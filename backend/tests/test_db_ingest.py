@@ -184,6 +184,41 @@ async def test_run_is_recorded(engine, cache):
     assert run[5] == FIXED_NOW
 
 
+async def test_runs_left_running_by_a_dead_load_are_closed_when_the_next_load_starts(engine, cache):
+    """적재가 도중에 죽으면 기록이 running으로 남아, 그 실행이 넣은 거래가 어느 주 리포트에도 안 들어간다.
+    적재는 잠금으로 하나만 도니, 다음 적재가 시작할 때 남은 running은 모두 죽은 것이다."""
+    async with engine.begin() as conn:
+        loaded, empty, other = [
+            (
+                await conn.execute(
+                    text("INSERT INTO etl_runs (job, status) VALUES (:job, 'running') RETURNING id"), {"job": job}
+                )
+            ).scalar_one()
+            for job in ("collect", "backfill", "aggregate")
+        ]
+        # 죽기 전에 한 단위는 적재했다(단위 기록은 적재와 같은 트랜잭션에 남는다)
+        await conn.execute(
+            text(
+                "INSERT INTO source_fetch_log (source_kind, sgg_cd, deal_ym, run_id, total_count, fetched_at) "
+                "VALUES ('apt_trade', '26350', '200001', :run, 0, now())"
+            ),
+            {"run": loaded},
+        )
+
+    await load(engine, cache)
+
+    closed = await rows(
+        engine,
+        "SELECT id, status, finished_at IS NOT NULL, error IS NOT NULL FROM etl_runs WHERE id <= :last ORDER BY id",
+        last=other,
+    )
+    assert closed == [
+        (loaded, "partial", True, True),
+        (empty, "failed", True, True),
+        (other, "running", False, False),  # 적재 잠금 밖의 작업은 건드리지 않는다
+    ]
+
+
 async def test_a_second_load_refuses_to_run_while_one_is_in_progress(engine, cache):
     """적재가 동시에 둘 돌면 같은 단지·거래를 놓고 deadlock이 난다(운영 서버에서 실제로 났다)."""
     async with engine.connect() as holder:

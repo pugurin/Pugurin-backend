@@ -961,6 +961,82 @@
 - `name`: 원천 이름. 비었거나 안내 문구("별도문의")면 `null`. `notice`: 이름 칸에 고시 번호만 있을 때(예: "부산광역시 고시 제2016-415호")
 - 경계 파일을 한 번도 안 실었으면 `503 DATA_NOT_READY`. 실었는데 걸러서 0건이면 `200`과 빈 배열(`meta.data_as_of`는 적재 시각). `bbox`가 없거나 잘못되면 `400`
 
+### 6.5 단지 주변 놀거리 (Leisure) [추가]
+
+단지 반경 1km 안의 PC방·노래방·보드게임카페·방탈출카페·당구장·볼링장 수. 카카오 로컬 키워드 검색을 서버가 대신 부른다. 로그인 없이 `X-Device-Id`만.
+
+| Method | Path | Auth | 설명 |
+|---|---|---|---|
+| GET | `/complexes/{complex_id}/leisure` | - | 단지 주변 업종별 개수 |
+
+```json
+{
+  "data": {
+    "radius_m": 1000,
+    "counts": { "pc_room": 6, "karaoke": 15, "board_game": 1, "escape_room": 1, "billiards": 6, "bowling": 0 },
+    "capped": [],
+    "unavailable_reason": null
+  },
+  "meta": { "data_as_of": "2026-11-30T15:00:00+09:00", "source_attribution": "카카오 로컬" }
+}
+```
+
+| 업종(`counts` 키) | 검색어 | 카카오 분류(`category_name`)에 들어 있어야 하는 말 |
+|---|---|---|
+| `pc_room` | PC방 | PC방 (`게임방,PC방`) |
+| `karaoke` | 노래방 | 노래방 (유흥주점·펜션은 빠진다) |
+| `board_game` | 보드카페 | 보드카페 |
+| `escape_room` | 방탈출카페 | 방탈출카페 |
+| `billiards` | 당구장 | 당구장 (`당구장,포켓볼`) |
+| `bowling` | 볼링장 | 볼링장 |
+
+- 키워드 검색만으로 세면 다른 업종이 섞인다(예: "노래방"에 유흥주점·펜션). 그래서 분류의 대분류 아래 단계 중 하나에 위 말이 들어 있는 곳만 센다
+- 카카오는 검색어 하나에 45개(15개 × 3쪽)까지만 준다. 그보다 많으면 개수는 45 이하로 나오고 그 업종이 `capped`에 들어간다. 프론트는 "45곳 이상"으로 보여 준다
+- 한 업종을 못 받으면(카카오 장애·한도·키 오류) 그 업종만 `null`. 전부 못 받거나 서버에 카카오 키(`KAKAO_REST_KEY`)가 없으면 모두 `null`이고 `unavailable_reason: "source_unavailable"`. 로그만 남기고 `500`을 주지 않는다
+- **캐시:** 같은 좌표(소수 5자리)는 24시간 서버 메모리에 둔다. 한 업종이라도 실패한 결과는 캐시하지 않는다. 서버를 다시 띄우면 비워진다
+- 없는 단지는 `404`. 실거래 데이터가 아직 없으면 다른 단지 API처럼 `503 DATA_NOT_READY`
+- 화면에 출처 `meta.source_attribution`("카카오 로컬")을 표시한다
+
+#### 6.5.1 지도 화면 안 놀거리 목록 (볼거리 탐색)
+
+지도에 보이는 범위 안의 놀거리 가게를 사진과 함께, 화면 가운데에서 가까운 순으로 준다. 업종·거름 방법은 위 표와 같다.
+
+| Method | Path | Auth | 설명 |
+|---|---|---|---|
+| GET | `/leisure/places?bbox=min_lng,min_lat,max_lng,max_lat&kind=karaoke,pc_room&offset=0&limit=20` | - | 범위 안 놀거리 목록 |
+
+- `bbox` 필수. 가로·세로가 0.2도를 넘으면 `400`(field `bbox`, "지도를 더 확대해 주세요")
+- `kind` 쉼표 구분, 없으면 6가지 전부. 모르는 값은 `400`(field `kind`)
+- `offset`(0~500, 기본 0), `limit`(1~30, 기본 20). `offset + items 수 < total`이면 더 있다
+
+```json
+{
+  "data": {
+    "items": [
+      {
+        "id": "12345678", "kind": "karaoke", "name": "럭키코인노래방", "category": "코인노래방",
+        "address": "부산 해운대구 구남로 1", "phone": "051-000-0000", "lat": 35.161, "lng": 129.16,
+        "place_url": "http://place.map.kakao.com/12345678",
+        "image": {
+          "url": "https://search1.kakaocdn.net/argon/656x0_80_wr/...",
+          "thumbnail_url": "https://search1.kakaocdn.net/argon/130x130_85_c/...",
+          "source_url": "https://blog.naver.com/..."
+        }
+      }
+    ],
+    "total": 37, "offset": 0,
+    "capped": ["karaoke"], "unavailable_kinds": [], "unavailable_reason": null
+  },
+  "meta": { "data_as_of": "2026-12-01T15:00:00+09:00", "source_attribution": "카카오 로컬 · 사진: 카카오 이미지 검색" }
+}
+```
+
+- `category`: 카카오 분류의 마지막 단계. 마지막 단계가 체인 상호(예: `보드카페 > 홈즈앤루팡`)면 한 단계 위(`보드카페`). `address`: 도로명이 있으면 도로명, 없으면 지번
+- **사진:** 이번 쪽(`offset`~`offset+limit`) 장소만 카카오 이미지 검색(`가게 이름 + 구`, 정확도순 첫 장, https 썸네일만)으로 찾는다. 블로그 사진이라 다른 가게 사진일 수 있다. `url`은 카카오 CDN의 가로 656 사진, `thumbnail_url`은 130×130(앱은 `url`이 안 열리면 대신 쓴다). 원본 주소(대개 네이버 블로그)는 다른 사이트에서 부르면 403이라 주지 않는다. 못 찾으면 `image: null`(앱은 업종 그림을 보여 준다). `source_url`은 사진이 실린 문서로, 앱은 사진 출처로 연결한다
+- `capped`: 그 업종이 범위 안에 45개 넘게 있어 일부만 들어 있다. `unavailable_kinds`: 카카오에서 못 받은 업종. 고른 업종을 전부 못 받거나 키가 없으면 `unavailable_reason: "source_unavailable"`이고 `items`는 빈 배열(`200`)
+- **캐시:** 같은 범위(좌표 소수 4자리)·업종은 1시간, 장소별 사진(못 찾은 것 포함)은 7일 서버 메모리에 둔다. 실패한 업종·사진은 기억하지 않는다
+- 실거래 데이터와 상관없이 동작한다(`DATA_NOT_READY` 없음)
+
 ## 7. 용어 해설 (Glossary) [1차]
 
 | Method | Path | 설명 |

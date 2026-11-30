@@ -45,6 +45,7 @@ from app.services.complex_service import ComplexService
 from app.services.facility_service import FacilityService
 from app.services.glossary_service import GlossaryService
 from app.services.interest_service import InterestService
+from app.services.leisure_service import LeisureService, PlaceCounter, PlaceFinder
 from app.services.map_service import MapService
 from app.services.notification_service import NotificationService
 from app.services.parcel_service import ParcelService
@@ -77,6 +78,7 @@ class Container:
     interest_service: InterestService
     notification_service: NotificationService
     transit_service: TransitService
+    leisure_service: LeisureService
     auth_service: AuthService
     oauth_providers: Mapping[SocialProvider, OAuthProvider] = field(default_factory=dict)
     social_unlinkers: Mapping[SocialProvider, SocialUnlinker] = field(default_factory=dict)
@@ -184,6 +186,8 @@ def build_container(
     station_search: StationSearch | None = None,
     school_search: SchoolSearch | None = None,
     transit_source: TransitSource | None = None,
+    leisure_source: PlaceCounter | None = None,
+    leisure_finder: PlaceFinder | None = None,
 ) -> Container:
     as_of = latest_etl_time(clock())
     if transit_source is None and settings.odsay_api_key:
@@ -201,6 +205,11 @@ def build_container(
     # 역 검색도 같은 카카오 키(키워드 검색)를 쓴다. 키가 없으면 역 결과 없이 검색한다
     if station_search is None and isinstance(address_search, KakaoGeocoder):
         station_search = address_search
+    # 놀거리 개수도 같은 카카오 키(키워드 검색)를 쓴다. 키가 없으면 source_unavailable
+    if leisure_source is None and isinstance(address_search, KakaoGeocoder):
+        leisure_source = address_search
+    if leisure_finder is None and isinstance(address_search, KakaoGeocoder):
+        leisure_finder = address_search
     facility_repo = PostgresFacilityRepository(db_engine) if db_engine else None
     # 학교 이름 검색은 학교 표(DB)에서 한다
     if school_search is None:
@@ -263,6 +272,7 @@ def build_container(
         ),
         # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable)
         transit_service=TransitService(transit_source, clock),
+        leisure_service=LeisureService(leisure_source, clock, finder=leisure_finder),
         transit_source=transit_source,
         auth_service=auth_service,
         oauth_providers=oauth_providers,

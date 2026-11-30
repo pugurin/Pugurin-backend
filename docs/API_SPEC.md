@@ -1399,6 +1399,8 @@
 | POST | `/notifications/email` | 필요 | 이메일 인증 코드 보내기 `{ "email": "a@b.com" }` → `204` |
 | POST | `/notifications/email/verify` | 필요 | 코드 확인 `{ "code": "123456" }` → `200`(GET settings와 같은 모양) |
 | DELETE | `/notifications/email` | 필요 | 저장된 주소와 인증 대기를 지움 → `204`. 메일 발송 설정이 꺼져 있어도 DB만 있으면 동작한다 |
+| GET | `/email/unsubscribe?u={user_id}&token={token}` | 불필요 | 수신 거부 확인 HTML 페이지(버튼이 같은 주소로 POST). 아무것도 바꾸지 않는다. `Cache-Control: no-store`. `X-Device-Id`도 필요 없다 |
+| POST | `/email/unsubscribe?u={user_id}&token={token}` | 불필요 | 수신을 끄고 "수신을 껐어요" 페이지(200)를 돌려준다. 확인 버튼과 RFC 8058 원클릭(`List-Unsubscribe=One-Click`, 본문은 무시)이 같이 쓴다. 토큰이 지금 저장된 주소의 것일 때만 지우고, 틀리거나 주소가 없어도 같은 200 페이지다. 메일 발송 설정이 꺼져 있어도 동작한다 |
 | PUT | `/devices/{device_id}` | 필요 | 푸시 토큰 등록/갱신 `{ "push_token": "string", "platform": "ios\|android" }` |
 | DELETE | `/devices/{device_id}` | 필요 | 푸시 토큰 해제 |
 

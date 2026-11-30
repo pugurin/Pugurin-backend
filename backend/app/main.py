@@ -27,6 +27,7 @@ from app.routers import (
     auctions,
     auth,
     complexes,
+    email_unsubscribe,
     facilities,
     glossary,
     health,
@@ -125,6 +126,7 @@ def create_app(
         )
 
     app.include_router(health.router, prefix=API_PREFIX)
+    app.include_router(email_unsubscribe.router, prefix=API_PREFIX)  # 메일 링크는 X-Device-Id를 못 보낸다
     app.include_router(internal.router)
     public = APIRouter(prefix=API_PREFIX, dependencies=[Depends(require_device_id)])
     # 고정 경로(/parcels/lookup)는 경로 변수(/parcels/{pnu})보다 먼저 등록되도록 각 라우터 안에서 선언 순서를 지켰다

@@ -9,6 +9,7 @@ from uuid import UUID
 
 from app.adapters.email import EmailSender, EmailSendError
 from app.core.dates import Clock
+from app.core.email_token import token_matches
 from app.core.errors import AppError, ErrorCode, source_unavailable, validation_error
 from app.repositories.postgres.emails import (
     MAX_CODES_PER_DAY,
@@ -105,3 +106,16 @@ class EmailService:
         if self._repo is None:
             raise source_unavailable(UNAVAILABLE)
         await self._repo.forget(user_id)
+
+    async def unsubscribe(self, user_id: UUID, token: str) -> None:
+        """메일 링크로 수신을 끈다. 지금 저장된 주소에 대한 토큰일 때만 지운다.
+
+        토큰이 틀리거나 회원·주소가 없어도 예외를 내지 않는다(주소 존재 여부를 드러내지 않으려는 것).
+        DB만 있으면 되고 SMTP 설정은 필요 없다.
+        """
+        if self._repo is None:
+            return
+        address = (await self._repo.status(user_id, self._clock())).address
+        if address is None or not token_matches(self._secret, user_id, address, token):
+            return
+        await self._repo.remove_if_matches(user_id, address)  # 그 사이 주소가 바뀌었으면 지우지 않는다

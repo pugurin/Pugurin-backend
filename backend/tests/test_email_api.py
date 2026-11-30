@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from app.core.config import Settings
+from app.core.email_token import unsubscribe_token
 from app.db import migrate
 from app.db.engine import make_engine
 from app.main import create_app
@@ -335,3 +336,104 @@ def test_delete_works_without_smtp(email_db):
             assert e2.settings()["email"]["address"] == "a@b.com"
             assert c2.delete(f"{URL}/email").status_code == 204
             assert e2.settings()["email"] is None
+
+
+# --- 로그인 없는 수신 거부 ---
+
+UNSUB = f"{API}/email/unsubscribe"
+OFF_PAGE = "수신을 껐어요"
+
+
+def verified_user(env: Env, email: str | None = None):
+    """주소 인증까지 마친 회원의 (id, 토큰, 주소). DB를 다른 테스트와 나눠 쓰므로 주소는 테스트마다 다르다."""
+    email = email or f"{uuid4().hex[:10]}@b.com"
+    env.request(email)
+    env.verify(env.last_code())
+    (row,) = env.rows("SELECT id FROM users WHERE report_email = :e", e=email)
+    return row.id, unsubscribe_token(SECRET, row.id, email), email
+
+
+def link(c: TestClient, method: str, **params):
+    """메일 링크 요청. X-Device-Id·Authorization 없이 보낸다(이벤트 루프를 같이 써야 해서 헤더만 잠시 뗀다)."""
+    saved = {k: c.headers.pop(k) for k in ("X-Device-Id", "Authorization") if k in c.headers}
+    try:
+        return c.request(method, UNSUB, params=params)
+    finally:
+        c.headers.update(saved)
+
+
+def test_unsubscribe_get_shows_confirm_without_changing(env):
+    uid, token, addr = verified_user(env)
+    r = link(env.c, "GET", u=str(uid), token=token)
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("text/html")
+    assert r.headers["cache-control"] == "no-store"
+    assert 'method="post"' in r.text
+    assert OFF_PAGE not in r.text
+    assert env.settings()["email"]["address"] == addr
+
+
+def test_unsubscribe_post_removes_address(env):
+    uid, token, addr = verified_user(env)
+    r = link(env.c, "POST", u=str(uid), token=token)
+    assert r.status_code == 200
+    assert OFF_PAGE in r.text
+    assert r.headers["cache-control"] == "no-store"
+    assert env.settings()["email"] is None
+
+
+def test_one_click_post_body_is_accepted(env):
+    uid, token, addr = verified_user(env)
+    saved = {k: env.c.headers.pop(k) for k in ("X-Device-Id", "Authorization")}
+    r = env.c.post(
+        UNSUB,
+        params={"u": str(uid), "token": token},
+        content="List-Unsubscribe=One-Click",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    env.c.headers.update(saved)
+    assert r.status_code == 200
+    assert OFF_PAGE in r.text
+    assert env.settings()["email"] is None
+
+
+def test_old_token_does_not_remove_new_address(env):
+    uid, old_token, _ = verified_user(env)
+    new = f"{uuid4().hex[:10]}@b.com"
+    env.clock.advance(minutes=2)
+    env.request(new)
+    env.verify(env.last_code())
+    assert env.settings()["email"]["address"] == new
+    r = link(env.c, "POST", u=str(uid), token=old_token)
+    assert r.status_code == 200
+    assert OFF_PAGE in r.text
+    assert env.settings()["email"]["address"] == new
+
+
+@pytest.mark.parametrize("params", ["bad", "missing_token", "bad_uuid", "no_params", "unknown_user"])
+def test_bad_token_gets_same_page(env, params):
+    uid, token, addr = verified_user(env)
+    query = {
+        "bad": {"u": str(uid), "token": "0" * 64},
+        "missing_token": {"u": str(uid)},
+        "bad_uuid": {"u": "not-a-uuid", "token": token},
+        "no_params": {},
+        "unknown_user": {"u": str(uuid4()), "token": token},
+    }[params]
+    assert link(env.c, "GET", **query).status_code == 200
+    r = link(env.c, "POST", **query)
+    assert r.status_code == 200
+    assert OFF_PAGE in r.text
+    assert env.settings()["email"]["address"] == addr
+
+
+def test_unsubscribe_works_without_smtp(email_db):
+    c, kakao, e = make_env(email_db)
+    with c:
+        c.headers["Authorization"] = f"Bearer {sign_up(c, kakao)}"
+        uid, token, addr = verified_user(e)
+        c2, _, e2 = make_env(email_db, smtp=False)
+        with c2:
+            r = link(c2, "POST", u=str(uid), token=token)
+            assert r.status_code == 200 and OFF_PAGE in r.text
+            assert e.settings()["email"] is None

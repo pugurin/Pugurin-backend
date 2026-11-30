@@ -137,7 +137,9 @@ class PostgresAccountRepository:
                     """
                     UPDATE users SET nickname = :withdrawn, provider = NULL, marketing_push = false,
                                      marketing_consented_at = NULL, settings = '{}', deleted_at = :now,
-                                     report_email = NULL, report_email_verified_at = NULL
+                                     report_email = NULL, report_email_verified_at = NULL,
+                                     email_code_sends = 0, email_code_window_start = NULL,
+                                     email_code_sent_at = NULL
                     WHERE id = :id AND deleted_at IS NULL
                     """
                 ),

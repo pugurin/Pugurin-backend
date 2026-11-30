@@ -101,5 +101,7 @@ class EmailService:
         return await repo.status(user_id, now)
 
     async def forget(self, user_id: UUID) -> None:
-        repo, _ = self._ready()
-        await repo.forget(user_id)
+        # 개인정보 삭제는 메일 발송 설정과 상관없이(DB만 있으면) 허용한다
+        if self._repo is None:
+            raise source_unavailable(UNAVAILABLE)
+        await self._repo.forget(user_id)

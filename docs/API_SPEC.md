@@ -1398,7 +1398,7 @@
 | PUT | `/notifications/settings` | 필요 | 켜고 끄기 `{ "weekly_report": false }` → GET과 같은 모양으로 응답. 다른 키는 `422` (구현됨). 끄면 저장된 이메일 주소와 인증 대기도 지운다 |
 | POST | `/notifications/email` | 필요 | 이메일 인증 코드 보내기 `{ "email": "a@b.com" }` → `204` |
 | POST | `/notifications/email/verify` | 필요 | 코드 확인 `{ "code": "123456" }` → `200`(GET settings와 같은 모양) |
-| DELETE | `/notifications/email` | 필요 | 저장된 주소와 인증 대기를 지움 → `204` |
+| DELETE | `/notifications/email` | 필요 | 저장된 주소와 인증 대기를 지움 → `204`. 메일 발송 설정이 꺼져 있어도 DB만 있으면 동작한다 |
 | PUT | `/devices/{device_id}` | 필요 | 푸시 토큰 등록/갱신 `{ "push_token": "string", "platform": "ios\|android" }` |
 | DELETE | `/devices/{device_id}` | 필요 | 푸시 토큰 해제 |
 
@@ -1408,7 +1408,7 @@
               "email": { "address": "a@b.com", "verified": true },
               "pending_email": null } }
   ```
-  - `email_available`: 서버에 메일 발송 계정(`PUGURIN_SMTP_USER`·`PUGURIN_SMTP_PASSWORD`)이 있는지. 없으면 세 쓰기 경로는 `503 SOURCE_UNAVAILABLE`
+  - `email_available`: 서버에 메일 발송 계정(`PUGURIN_SMTP_USER`·`PUGURIN_SMTP_PASSWORD`)이 있는지. 없으면 코드 보내기·확인은 `503 SOURCE_UNAVAILABLE`(지우기는 예외)
   - `email`: 인증을 마친 주소(리포트를 받는 곳). `pending_email`: 코드를 보냈지만 인증 전인 주소(10분 안). 새 주소로 다시 인증해도 마치기 전까지는 원래 주소로 받는다
   - 주소는 앞뒤 공백을 떼고 소문자로 저장한다. 형식이 틀리거나 254자를 넘으면 `400`
   - 코드는 6자리 숫자, 10분 유효. 다시 받기는 60초 뒤부터, 회원당 하루 5번까지이며 넘으면 `429 RATE_LIMITED`. 서버 하루 발송 상한(400통)에 걸리거나 메일을 못 보내면 `503`

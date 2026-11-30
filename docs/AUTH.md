@@ -76,7 +76,7 @@
 
 ### 7. 탈퇴 `DELETE /users/me`
 
-- 한 트랜잭션에서: 소셜 연결 행 삭제(지우기 전에 소셜 ID를 읽어 둔다), 닉네임을 "탈퇴한 사용자"로, 마케팅 동의·리포트 받는 주소(`report_email`) 등 개인 항목 비우기, 인증 대기 행(`email_verifications`) 삭제, `deleted_at` 기록, 그 사용자의 refresh token **행 삭제**.
+- 한 트랜잭션에서: 소셜 연결 행 삭제(지우기 전에 소셜 ID를 읽어 둔다), 닉네임을 "탈퇴한 사용자"로, 마케팅 동의·리포트 받는 주소(`report_email`) 등 개인 항목 비우기, 인증 대기 행(`email_verifications`) 삭제, 코드 발송 횟수·시각 열 초기화, `deleted_at` 기록, 그 사용자의 refresh token **행 삭제**.
 - 커밋한 뒤 **카카오 연결 끊기**: `POST https://kapi.kakao.com/v1/user/unlink`(`Authorization: KakaoAK <PUGURIN_KAKAO_ADMIN_KEY>`, `target_id_type=user_id&target_id=<카카오 회원번호>`). 키가 없거나 실패해도 탈퇴는 그대로 끝나고 경고 로그만 남는다(로그에 소셜 ID는 넣지 않는다).
 - **결정:** 네이버·구글은 연결 끊기에 그 사용자의 제공자 토큰이 필요한데 우리는 제공자 토큰을 저장하지 않으므로 서버에서 끊지 않는다. 사용자가 네이버·구글 계정 설정에서 직접 끊을 수 있다.
 - 같은 소셜 계정으로 다시 가입하면 새 사용자로 만든다(이전 기록과 잇지 않는다).

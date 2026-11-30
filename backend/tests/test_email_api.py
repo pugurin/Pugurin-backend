@@ -104,7 +104,7 @@ def test_settings_show_email_unavailable_without_smtp(email_db):
         assert data == {"weekly_report": True, "email_available": False, "email": None, "pending_email": None}
         assert e.request().status_code == 503
         assert e.verify("123456").status_code == 503
-        assert c.delete(f"{URL}/email").status_code == 503
+        assert c.delete(f"{URL}/email").status_code == 204  # 지우기는 발송 설정과 상관없다
     assert e.sender.sent == []
 
 
@@ -192,7 +192,7 @@ def test_resend_waits_60_seconds_and_5_per_day(env):
     assert r.json()["error"]["code"] == "RATE_LIMITED"
     assert len(env.sender.sent) == 5
     # 24시간이 지나면 다시 받는다(시계를 24시간 돌리면 로그인 토큰이 만료되므로 창 시작 시각을 당긴다)
-    env.rows("UPDATE email_verifications SET sends_window_start = sends_window_start - interval '25 hours'")
+    env.rows("UPDATE users SET email_code_window_start = email_code_window_start - interval '25 hours'")
     assert env.request().status_code == 204
 
 
@@ -283,4 +283,55 @@ def test_weekly_off_blocks_code_request_and_verify(env):
     assert len(env.sender.sent) == sent
     assert env.settings()["pending_email"] is None
     env.c.put(f"{URL}/settings", json={"weekly_report": True})
+    env.clock.advance(seconds=60)
     assert env.request("b@b.com").status_code == 204  # 다시 켜면 새로 인증할 수 있다
+
+
+def test_deleting_pending_does_not_reset_resend_wait(env):
+    assert env.request().status_code == 204
+    assert env.c.delete(f"{URL}/email").status_code == 204
+    assert env.request().status_code == 429
+    assert len(env.sender.sent) == 1
+
+
+def test_turning_weekly_off_and_on_does_not_reset_daily_limit(env):
+    for _ in range(5):
+        assert env.request().status_code == 204
+        env.clock.advance(seconds=60)
+    env.c.put(f"{URL}/settings", json={"weekly_report": False})
+    env.c.put(f"{URL}/settings", json={"weekly_report": True})
+    r = env.request()
+    assert r.status_code == 429
+    assert len(env.sender.sent) == 5
+
+
+def test_exhausting_attempts_does_not_reset_limits(env):
+    env.request()
+    wrong = env.wrong_code()
+    for _ in range(5):
+        env.verify(wrong)
+    assert env.settings()["pending_email"] is None
+    assert env.request().status_code == 429  # 60초가 아직 안 지났다
+    assert len(env.sender.sent) == 1
+
+
+def test_verified_then_removed_keeps_limits(env):
+    env.request()
+    env.verify(env.last_code())
+    env.c.delete(f"{URL}/email")
+    assert env.request().status_code == 429
+
+
+def test_delete_works_without_smtp(email_db):
+    c, kakao, e = make_env(email_db)
+    with c:
+        c.headers["Authorization"] = f"Bearer {sign_up(c, kakao)}"
+        e.request("a@b.com")
+        e.verify(e.last_code())
+        c2, _, e2 = make_env(email_db, smtp=False)
+        c2.headers["Authorization"] = c.headers["Authorization"]
+        with c2:
+            assert e2.settings()["email_available"] is False
+            assert e2.settings()["email"]["address"] == "a@b.com"
+            assert c2.delete(f"{URL}/email").status_code == 204
+            assert e2.settings()["email"] is None

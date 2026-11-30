@@ -51,24 +51,33 @@ class AttemptResult:
     remaining: int = 0  # WRONG일 때 더 틀려도 되는 횟수
 
 
-# 같은 회원의 요청이 겹치면 행 잠금이 직렬로 세워서, 뒤 요청은 앞 요청이 찍은 sent_at을 보고 막힌다.
+# 횟수와 마지막 발송 시각은 users에 둔다. 대기 행을 지워도(삭제·리포트 끄기·오답 소진·인증 성공) 제한이 풀리지 않게.
+# users 행 하나가 같은 회원의 동시 요청을 직렬로 세운다(뒤 요청은 앞 요청이 찍은 시각을 보고 막힌다).
 # 24시간 창이 지났으면 횟수를 1로 되돌린다
-_START = text(
+_COUNT = text(
     """
-    INSERT INTO email_verifications AS ev
-        (user_id, email, code_hash, expires_at, attempts, sent_at, sends_today, sends_window_start)
-    VALUES (:user, :email, :hash, :expires, 0, :now, 1, :now)
-    ON CONFLICT (user_id) DO UPDATE SET
-        email = EXCLUDED.email, code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at,
-        attempts = 0, sent_at = EXCLUDED.sent_at,
-        sends_today = CASE WHEN ev.sends_window_start > :window_before THEN ev.sends_today + 1 ELSE 1 END,
-        sends_window_start = CASE WHEN ev.sends_window_start > :window_before
-                                  THEN ev.sends_window_start ELSE EXCLUDED.sent_at END
-    WHERE ev.sent_at <= :cool_before AND (ev.sends_window_start <= :window_before OR ev.sends_today < :max_codes)
+    UPDATE users SET
+        email_code_sends = CASE WHEN email_code_window_start > :window_before THEN email_code_sends + 1 ELSE 1 END,
+        email_code_window_start = CASE WHEN email_code_window_start > :window_before
+                                       THEN email_code_window_start ELSE :now END,
+        email_code_sent_at = :now
+    WHERE id = :user AND deleted_at IS NULL
+      AND (email_code_sent_at IS NULL OR email_code_sent_at <= :cool_before)
+      AND (email_code_window_start IS NULL OR email_code_window_start <= :window_before
+           OR email_code_sends < :max_codes)
     RETURNING 1
     """
 )
-_LAST_SENT = text("SELECT sent_at FROM email_verifications WHERE user_id = :user")
+_UPSERT = text(
+    """
+    INSERT INTO email_verifications (user_id, email, code_hash, expires_at, attempts, sent_at)
+    VALUES (:user, :email, :hash, :expires, 0, :now)
+    ON CONFLICT (user_id) DO UPDATE SET
+        email = EXCLUDED.email, code_hash = EXCLUDED.code_hash, expires_at = EXCLUDED.expires_at,
+        attempts = 0, sent_at = EXCLUDED.sent_at
+    """
+)
+_LAST_SENT = text("SELECT email_code_sent_at FROM users WHERE id = :user")
 _PENDING = text("SELECT email, expires_at, attempts FROM email_verifications WHERE user_id = :user")
 _LOCK_PENDING = text(
     "SELECT email, code_hash, expires_at, attempts FROM email_verifications WHERE user_id = :user FOR UPDATE"
@@ -120,10 +129,10 @@ class PostgresEmailRepository:
         now: datetime,
         deliver: Callable[[], Awaitable[None]] | None = None,
     ) -> StartResult:
-        """대기 행을 새 코드로 바꾼다. 60초·하루 5번을 넘으면 아무것도 바꾸지 않는다.
+        """회원별 횟수를 세고 대기 행을 새 코드로 바꾼다. 60초·하루 5번을 넘으면 아무것도 바꾸지 않는다.
 
         `deliver`는 행을 바꾼 같은 트랜잭션 안에서 부른다. 메일을 못 보내 예외가 나면 행도 되돌아가서
-        받지도 못한 코드가 남지 않고, 횟수도 쓰이지 않는다.
+        받지도 못한 코드가 남지 않고, 횟수도 쓰이지 않는다(둘 다 같은 트랜잭션).
         """
         async with self._engine.begin() as conn:
             params = {
@@ -136,9 +145,12 @@ class PostgresEmailRepository:
                 "window_before": now - SEND_WINDOW,
                 "max_codes": MAX_CODES_PER_DAY,
             }
-            if (await conn.execute(_START, params)).first() is None:
-                last = (await conn.execute(_LAST_SENT, {"user": user_id})).scalar_one()
+            if (await conn.execute(_COUNT, params)).first() is None:
+                last = (await conn.execute(_LAST_SENT, {"user": user_id})).scalar_one_or_none()
+                if last is None:  # 탈퇴한 회원
+                    return StartResult.DAILY_LIMIT
                 return StartResult.TOO_SOON if last > now - RESEND_WAIT else StartResult.DAILY_LIMIT
+            await conn.execute(_UPSERT, params)
             if deliver is not None:
                 await deliver()
         return StartResult.STARTED
@@ -146,7 +158,6 @@ class PostgresEmailRepository:
     async def attempt(self, user_id: UUID, code_hash: str, now: datetime) -> AttemptResult:
         async with self._engine.begin() as conn:
             row = (await conn.execute(_LOCK_PENDING, {"user": user_id})).first()
-            # 만료된 행은 남긴다. 지우면 하루 5번 횟수가 되돌아가기 때문이다
             if row is None or row.expires_at <= now:
                 return AttemptResult(AttemptOutcome.EXPIRED)
             if hmac.compare_digest(row.code_hash, code_hash):

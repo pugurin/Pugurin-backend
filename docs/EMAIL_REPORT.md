@@ -59,6 +59,7 @@
 - `users`
   - `report_email text NULL`: **인증을 마친** 주소만 저장한다. 수신을 끄면 NULL로 바꾼다. 수신 끄기는 이메일 끄기, 수신 거부 링크, 그리고 "주간 리포트 받기" 스위치 끄기(`weekly_report: false`)를 모두 말한다. 스위치를 끌 때 대기 중인 인증도 함께 지운다. 다시 켜면 주소를 새로 넣고 인증해야 한다. 리포트를 받지 않는 회원의 주소는 갖고 있지 않는다.
   - `report_email_verified_at timestamptz NULL`
+  - `email_code_sends int NOT NULL DEFAULT 0`, `email_code_window_start timestamptz NULL`, `email_code_sent_at timestamptz NULL`: 회원당 인증 코드 발송 횟수(하루 5번)와 마지막 발송 시각(60초 대기)을 센다. 대기 행을 지워도(주소 지우기, 리포트 끄기, 오답 5번, 인증 성공) 제한이 풀리지 않게 대기 행이 아니라 `users`에 둔다.
 - `email_verifications` 새 표. 회원당 한 행이다.
   - `user_id uuid PK REFERENCES users ON DELETE CASCADE`
   - `email text NOT NULL`
@@ -66,7 +67,6 @@
   - `expires_at timestamptz NOT NULL`: 10분 뒤다.
   - `attempts int NOT NULL DEFAULT 0`: 5번 틀리면 행을 지운다.
   - `sent_at timestamptz NOT NULL`
-  - `sends_today int NOT NULL DEFAULT 1`, `sends_window_start timestamptz NOT NULL`: 회원당 하루 5번 제한을 센다.
 - `notifications`
   - `emailed_at timestamptz NULL`: 보낸 리포트에 시각을 찍는다.
 - `email_sends` 새 표. 하루 상한을 세는 기록이다.
@@ -74,7 +74,7 @@
   - `kind text CHECK (kind IN ('verify', 'report'))`
   - `sent_at timestamptz NOT NULL`
   - 사용자 id나 주소는 남기지 않는다. 7일 지난 행은 배치가 지운다.
-- 탈퇴: 익명화 UPDATE에서 `report_email`과 `report_email_verified_at`도 NULL로 바꾼다. `email_verifications`도 지운다. 사용자 행이 남으므로 CASCADE가 걸리지 않아서 직접 지워야 한다.
+- 탈퇴: 익명화 UPDATE에서 `report_email`과 `report_email_verified_at`도 NULL로, 코드 발송 횟수·시각 세 열은 0·NULL로 바꾼다. `email_verifications`도 지운다. 사용자 행이 남으므로 CASCADE가 걸리지 않아서 직접 지워야 한다.
 
 ## 6. API
 

@@ -291,8 +291,8 @@ async def _pg_repo_with_email(accounts_db):
         await conn.execute(
             text(
                 """
-                INSERT INTO email_verifications (user_id, email, code_hash, expires_at, sent_at, sends_window_start)
-                VALUES (:u, 'new@b.kr', 'h', :exp, :now, :now)
+                INSERT INTO email_verifications (user_id, email, code_hash, expires_at, sent_at)
+                VALUES (:u, 'new@b.kr', 'h', :exp, :now)
                 """
             ),
             {"u": user.id, "exp": NOW + timedelta(minutes=10), "now": NOW},

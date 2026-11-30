@@ -14,6 +14,16 @@ KIND_INTEREST_REPORT = "interest_report"
 
 
 @dataclass(frozen=True)
+class ReportDraft:
+    """넣을 리포트 한 통(회원 한 명 몫)."""
+
+    user_id: UUID
+    title: str
+    summary: str
+    payload: dict
+
+
+@dataclass(frozen=True)
 class Notification:
     id: UUID
     kind: str
@@ -27,17 +37,21 @@ class Notification:
 
 # 같은 주를 다시 돌려도 한 통만 남긴다(이미 만든 리포트는 덮지 않는다).
 # 탈퇴한 회원이나 리포트 받기를 끈 회원에겐 넣지 않는다(대상 조회 뒤에 끈 경우도 여기서 거른다).
-# FOR SHARE로 행을 잡아 탈퇴·설정 변경 트랜잭션과 겹쳐도 어긋나지 않게 한다
+# FOR SHARE로 행을 잡아 탈퇴·설정 변경 트랜잭션과 겹쳐도 어긋나지 않게 한다.
+# 여러 회원 몫을 배열로 받아 한 문장으로 넣는다(회원마다 DB를 오가지 않게). 넣은 회원 id를 돌려준다
 _INSERT = text(
     """
     INSERT INTO notifications (id, user_id, kind, period_start, title, summary, payload, created_at)
-    SELECT :id, :user, :kind, :period, :title, :summary, CAST(:payload AS jsonb), :now
+    SELECT r.id, r.user_id, :kind, :period, r.title, r.summary, CAST(r.payload AS jsonb), :now
+    FROM unnest(CAST(:ids AS uuid[]), CAST(:users AS uuid[]), CAST(:titles AS text[]),
+                CAST(:summaries AS text[]), CAST(:payloads AS text[])) AS r(id, user_id, title, summary, payload)
     WHERE EXISTS (
         SELECT 1 FROM users
-        WHERE id = :user AND deleted_at IS NULL AND coalesce((settings->>'weekly_report')::boolean, true)
+        WHERE id = r.user_id AND deleted_at IS NULL AND coalesce((settings->>'weekly_report')::boolean, true)
         FOR SHARE
     )
     ON CONFLICT (user_id, kind, period_start) DO NOTHING
+    RETURNING user_id
     """
 )
 _COLUMNS = "id, kind, period_start, title, summary, payload, read_at, created_at"
@@ -72,18 +86,27 @@ class PostgresNotificationRepository:
         self, user_id: UUID, period_start: date, title: str, summary: str, payload: dict, now: datetime
     ) -> bool:
         """새로 넣었으면 True, 같은 주 리포트가 이미 있거나 탈퇴했거나 리포트를 끈 회원이면 False."""
+        return bool(await self.insert_reports(period_start, [ReportDraft(user_id, title, summary, payload)], now))
+
+    async def insert_reports(self, period_start: date, drafts: list[ReportDraft], now: datetime) -> set[UUID]:
+        """같은 주 리포트 여러 통을 한 트랜잭션·한 문장으로 넣는다. 새로 넣은 회원 id
+        (이미 받았거나 탈퇴했거나 리포트를 끈 회원은 빠진다)."""
+        if not drafts:
+            return set()
+        # 잠금 순서를 정해 둔다(같은 회원들을 다른 순서로 잡는 트랜잭션과 엇갈리지 않게)
+        drafts = sorted(drafts, key=lambda d: d.user_id)
         params = {
-            "id": uuid4(),
-            "user": user_id,
+            "ids": [uuid4() for _ in drafts],
+            "users": [d.user_id for d in drafts],
+            "titles": [d.title for d in drafts],
+            "summaries": [d.summary for d in drafts],
+            "payloads": [json.dumps(d.payload, ensure_ascii=False) for d in drafts],
             "kind": KIND_INTEREST_REPORT,
             "period": period_start,
-            "title": title,
-            "summary": summary,
-            "payload": json.dumps(payload, ensure_ascii=False),
             "now": now,
         }
         async with self._engine.begin() as conn:
-            return (await conn.execute(_INSERT, params)).rowcount == 1
+            return set((await conn.execute(_INSERT, params)).scalars())
 
     async def list(self, user_id: UUID, offset: int, limit: int) -> list[Notification]:
         """최신순."""

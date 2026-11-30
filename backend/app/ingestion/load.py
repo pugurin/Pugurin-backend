@@ -271,6 +271,19 @@ _AREA_TYPES = (
 _START_RUN = text(
     "INSERT INTO etl_runs (job, status, params) VALUES (:job, 'running', CAST(:params AS jsonb)) RETURNING id"
 )
+# 적재는 LOAD_LOCK_KEY로 하나만 돌므로, 잠금을 잡은 뒤에도 running인 적재 기록은 도중에 죽은 실행이다.
+# 그대로 두면 그 실행이 넣은 거래가 어느 주 리포트에도 '새 거래'로 잡히지 않는다(완료된 실행만 본다).
+# 한 단위라도 적재했으면(단위 기록은 적재와 같은 트랜잭션) partial, 아니면 failed로 닫는다
+_CLOSE_DEAD_RUNS = text(
+    """
+    UPDATE etl_runs r
+    SET status = CASE WHEN EXISTS (SELECT 1 FROM source_fetch_log l WHERE l.run_id = r.id)
+                      THEN 'partial' ELSE 'failed' END,
+        finished_at = now(),
+        error = coalesce(r.error || ' / ', '') || '도중에 멈춘 적재(다음 적재가 닫음)'
+    WHERE r.job IN ('collect', 'backfill') AND r.status = 'running'
+    """
+)
 
 
 # ── 적재 ─────────────────────────────────────────────────────
@@ -278,6 +291,7 @@ _START_RUN = text(
 
 async def _start_run(engine: AsyncEngine, job: str, params: dict) -> int:
     async with engine.begin() as conn:
+        await conn.execute(_CLOSE_DEAD_RUNS)
         return (
             await conn.execute(
                 _START_RUN,

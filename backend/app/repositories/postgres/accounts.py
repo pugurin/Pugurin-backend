@@ -122,7 +122,7 @@ class PostgresAccountRepository:
             # FOR UPDATE가 아니라 FOR NO KEY UPDATE: 토큰 갱신의 INSERT가 FK 확인으로 거는 FOR KEY SHARE와는
             # 부딪치지 않아야 교착(갱신은 토큰 행→사용자 행, 탈퇴는 사용자 행→토큰 행)이 생기지 않는다
             await conn.execute(text("SELECT 1 FROM users WHERE id = :id FOR NO KEY UPDATE"), {"id": user_id})
-            # 바로 익명화한다. 위 잠금과 함께, 리포트 배치의 insert_report(EXISTS … FOR SHARE)가
+            # 바로 익명화한다. 위 잠금과 함께, 리포트 배치의 insert_reports(EXISTS … FOR SHARE)가
             # 탈퇴 뒤 알림을 남기지 않게 한다
             await conn.execute(
                 text(

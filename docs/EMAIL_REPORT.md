@@ -66,6 +66,7 @@
   - `expires_at timestamptz NOT NULL`: 10분 뒤다.
   - `attempts int NOT NULL DEFAULT 0`: 5번 틀리면 행을 지운다.
   - `sent_at timestamptz NOT NULL`
+  - `sends_today int NOT NULL DEFAULT 1`, `sends_window_start timestamptz NOT NULL`: 회원당 하루 5번 제한을 센다.
 - `notifications`
   - `emailed_at timestamptz NULL`: 보낸 리포트에 시각을 찍는다.
 - `email_sends` 새 표. 하루 상한을 세는 기록이다.
@@ -92,12 +93,12 @@
   - 이미 인증된 주소가 있어도 새 주소로 인증을 다시 시작할 수 있다. 인증을 마치기 전까지는 원래 주소로 계속 받는다.
 - `POST /notifications/email/verify` `{code}`: 코드가 맞으면 `report_email`을 저장하고 대기 행을 지운다.
   - 코드가 틀리면 400이고 남은 횟수를 알려 준다.
-  - 만료됐거나 5번 틀렸으면 410이다.
+  - 만료됐거나 5번 틀렸으면 410(`EXPIRED`, 새 오류 코드)이다.
 - `DELETE /notifications/email`: 주소와 대기 행을 지운다. 수신 끄기다.
 - `GET /email/unsubscribe?token=…`: 확인 버튼이 있는 HTML 페이지를 돌려준다. 메일 보안 검사기가 링크를 미리 열어도 바로 꺼지지 않게 하려는 것이다.
 - 두 수신 거부 경로는 `X-Device-Id`를 요구하는 `public` 라우터(`require_device_id`) 밖에 둔다. 메일 링크와 메일 서버의 원클릭 POST는 그 헤더를 보낼 수 없기 때문이다. 레이트 리밋은 IP 기준만 건다.
 - `POST /email/unsubscribe?token=…`: 수신을 끈다. 페이지의 확인 버튼과 메일 헤더의 원클릭 수신 거부(RFC 8058)가 둘 다 이 경로를 쓴다.
-  - 토큰은 `HMAC-SHA256(jwt_secret, user_id + ":" + email)`이다. 토큰의 주소가 지금 저장된 주소와 같을 때만 지운다. 주소를 바꾼 뒤 옛 메일의 링크로는 지워지지 않는다.
+  - 링크는 `?u={user_id}&token={token}`이고, 토큰은 `HMAC-SHA256(jwt_secret, user_id + ":" + email)`의 hex다. 토큰의 주소가 지금 저장된 주소와 같을 때만 지운다. 주소를 바꾼 뒤 옛 메일의 링크로는 지워지지 않는다.
   - 결과는 같은 페이지다("수신을 껐어요").
 - 공개 링크는 웹 주소 `https://pugurin.vercel.app/api/v1/...`를 쓴다. Vercel이 `/api`를 백엔드로 넘긴다. 이 주소는 설정 값 `PUGURIN_PUBLIC_WEB_URL`로 둔다.
 

@@ -6,11 +6,12 @@ from datetime import UTC, date, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from app.core.dates import KST
 from app.db import migrate
 from app.db.engine import make_engine
+from app.services import interest_report
 from app.services.interest_report import (
     ReportRun,
     ReportWeekNotOver,
@@ -1027,3 +1028,36 @@ async def test_unfinished_week_is_refused(engine):
     with pytest.raises(ReportWeekNotOver):
         await generate(engine, week=date(2026, 11, 23))
     assert await reports(engine) == []
+
+
+async def test_reports_are_inserted_a_batch_at_a_time(engine, monkeypatch):
+    """회원마다 트랜잭션을 열면 회원 수만큼 DB를 오간다. 묶음 단위로 한 번에 넣되,
+    탈퇴·리포트 끔·이미 받음은 지금처럼 회원마다 거른다."""
+    monkeypatch.setattr(interest_report, "INSERT_BATCH", 2)
+    first = await busy_week(engine)
+    others = [await user(engine, GARAM) for _ in range(3)]
+    off = await user(engine, GARAM, settings={"weekly_report": False})
+    gone = await user(engine, GARAM)
+    await generate_interest_reports(engine, week=WEEK, now=NOW)  # 첫 회원 몫만 미리 받게 아래에서 지운다
+    async with engine.begin() as conn:
+        await conn.execute(text("DELETE FROM notifications WHERE user_id <> :u"), {"u": first})
+        await conn.execute(text("UPDATE users SET deleted_at = :now WHERE id = :u"), {"now": NOW, "u": gone})
+
+    inserts = []
+
+    def count(conn, cursor, statement, *_):
+        if statement.lstrip().startswith("INSERT INTO notifications"):
+            inserts.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count)
+    try:
+        result = await generate(engine)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count)
+
+    # 대상: 첫 회원(이미 받음)·others 3명 = 4명(끈 회원과 탈퇴한 회원은 대상 조회에서 빠진다) → 2개씩 2번
+    assert (result.users, result.created, result.skipped_existing) == (4, 3, 1)
+    assert len(inserts) == 2
+    receivers = {r.user_id for r in await reports(engine)}
+    assert receivers == {first, *others}
+    assert off not in receivers and gone not in receivers

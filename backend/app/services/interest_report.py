@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from app.core.dates import KST
 from app.core.geo import SQM_PER_PYEONG
 from app.repositories.postgres.auctions import AREA_TOLERANCE_M2, AUCTION_COMPLEX_LINK
-from app.repositories.postgres.notifications import PostgresNotificationRepository
+from app.repositories.postgres.notifications import PostgresNotificationRepository, ReportDraft
 from app.repositories.types import AuctionSource, RedevelopmentKind, RedevelopmentStage
 
 logger = logging.getLogger(__name__)
@@ -32,6 +32,7 @@ MAX_AREA_LINES = 3  # 단지마다 평형 줄 상한. 넘치면 '외 N개 평형
 PREV_TRADE_MAX_DAYS = 365  # 직전 같은 평형 거래가 최근 거래보다 이만큼 넘게 오래됐으면 비교하지 않는다
 SOURCES = ["국토교통부 실거래가 공개시스템", "대법원 법원경매정보·온비드", "부산광역시 정비사업 정보"]
 LAG_NOTICE = "최근 30일 거래는 아직 신고되지 않았을 수 있어요"
+INSERT_BATCH = 500  # 리포트를 이만큼씩 한 트랜잭션으로 넣는다(회원마다 DB를 오가지 않게, 잠금은 짧게)
 
 # 프론트 REDEVELOPMENT_STEPS의 label·진행 표시 밖 단계 이름과 같은 말(src/state/redevelopment.ts)
 STAGE_LABEL: dict[RedevelopmentStage, str] = {
@@ -493,7 +494,8 @@ async def generate_interest_reports(engine: AsyncEngine, *, week: date, now: dat
         # 단지마다 한 번 계산해 회원 사이에 같은 블록을 쓴다
         blocks = {cid: _complex_block(c, facts) for cid, c in infos.items()}
 
-    created = skipped_empty = skipped_existing = 0
+    skipped_empty = 0
+    drafts: list[ReportDraft] = []
     for user_id, target_ids in targets.items():
         # 지워진 단지(관심 행은 남는다)는 이름을 몰라 리포트에서 뺀다
         mine = {parsed[t] for t in target_ids if t in parsed and parsed[t] in infos}
@@ -502,8 +504,11 @@ async def generate_interest_reports(engine: AsyncEngine, *, week: date, now: dat
             skipped_empty += 1
             continue
         title, summary, payload = report
-        if await repo.insert_report(user_id, week, title, summary, payload, now):
-            created += 1
-        else:
-            skipped_existing += 1
+        drafts.append(ReportDraft(user_id, title, summary, payload))
+
+    created = 0
+    for i in range(0, len(drafts), INSERT_BATCH):
+        created += len(await repo.insert_reports(week, drafts[i : i + INSERT_BATCH], now))
+    # 이미 받은 회원과, 대상 조회 뒤에 탈퇴하거나 리포트를 끈 회원
+    skipped_existing = len(drafts) - created
     return ReportRun(len(targets), created, skipped_empty, skipped_existing, no_collect=False)

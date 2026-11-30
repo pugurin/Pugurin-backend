@@ -1,6 +1,6 @@
 # 관심 단지 주간 리포트 이메일
 
-상태: 설계(2026-11-30). 리포트 본체는 [INTEREST_COMPLEX_REPORT.md](INTEREST_COMPLEX_REPORT.md)(#71·#72·#73)를 따른다.
+상태: 설계(2026-11-30). 발송 배치(`send_report_emails`)·worker 연결·`report-emails` 명령 구현됨. 리포트 본체는 [INTEREST_COMPLEX_REPORT.md](INTEREST_COMPLEX_REPORT.md)(#71·#72·#73)를 따른다.
 
 ## 1. 왜
 

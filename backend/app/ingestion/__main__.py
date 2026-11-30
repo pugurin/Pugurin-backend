@@ -1,10 +1,12 @@
 import argparse
 import asyncio
+import logging
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
 from app.adapters.building import BuildingRegisterClient
+from app.adapters.email import GmailSmtpSender
 from app.adapters.facilities import HiraHospitalClient, NeisSchoolClient
 from app.adapters.kakao import KakaoGeocoder
 from app.adapters.madangs import MadangsClient
@@ -28,6 +30,7 @@ from app.ingestion.school_zones import NoElementarySchools, default_zone_dir, fi
 from app.ingestion.supply import sync_supply_areas
 from app.ingestion.worker import run_daily, run_weekly
 from app.services.interest_report import ReportRun, ReportWeekNotOver, generate_interest_reports, week_start
+from app.services.report_email import EmailRun, send_report_emails
 
 
 def _status(settings: Settings) -> int:
@@ -278,6 +281,8 @@ async def _supply(settings: Settings, max_calls: int | None = None) -> int:
 async def _daily(settings: Settings, args: argparse.Namespace) -> int:
     """worker 하루치: 실거래가 수집·적재, 그다음 경매·학교·병원·학원·공급면적·정비사업 동기화(키가 있을 때)."""
     code = await _refresh(settings, args)
+    # 실패했거나 상한 때문에 밀린 리포트 메일을 보낸다. 메일 오류는 수집 결과 코드에 영향을 주지 않는다
+    print(await _report_emails(settings))
     if settings.auction_api_key:
         code = max(code, await _auctions(settings))
     if settings.neis_api_key or settings.hospital_api_key or settings.academy_api_key:
@@ -310,7 +315,8 @@ async def _worker_loops(settings: Settings, args: argparse.Namespace) -> None:
 
 async def _weekly_job(settings: Settings) -> str:
     try:
-        return await _weekly_reports(settings)
+        generated = await _weekly_reports(settings)
+        return f"{generated}\n{await _report_emails(settings)}"
     # 아직 끝나지 않은 주: 기록만 하고 다음 주를 기다린다. 다른 오류는 올려 1시간 뒤 재시도
     except ReportWeekNotOver as e:
         return f"리포트를 만들지 않음: {e}"
@@ -323,6 +329,40 @@ def _format_report(week: date, r: ReportRun) -> str:
         f"{week} 주 리포트: 회원 {r.users}명 · 새로 {r.created} · 무소식 {r.skipped_empty}"
         f" · 이미 있음 {r.skipped_existing}"
     )
+
+
+def _format_emails(r: EmailRun) -> str:
+    line = f"리포트 메일: 보냄 {r.sent} · 실패 {r.failed} · 남음 {r.left}"
+    return f"{line} (멈춤: {r.stopped})" if r.stopped else line
+
+
+async def _report_emails(settings: Settings) -> str:
+    """대기 중인 리포트 메일을 보낸다. 결과는 한 줄 요약이고, 어떤 오류도 올리지 않는다(생성 결과를 가리지 않게)."""
+    if not settings.email_enabled:
+        return "리포트 메일: SMTP 설정이 없어 보내지 않음"
+    if not settings.database_url or not settings.jwt_secret:
+        return "리포트 메일: PUGURIN_DATABASE_URL·PUGURIN_JWT_SECRET이 없어 보내지 않음"
+    try:
+        engine = make_engine(settings.database_url)
+        try:
+            run = await send_report_emails(
+                engine,
+                GmailSmtpSender(settings.smtp_user, settings.smtp_password),
+                now=datetime.now(KST),
+                secret=settings.jwt_secret,
+                public_web_url=settings.public_web_url.rstrip("/"),
+            )
+        finally:
+            await engine.dispose()
+    except Exception as e:  # noqa: BLE001
+        logging.getLogger(__name__).warning("리포트 메일 배치 실패: %s", type(e).__name__)
+        return f"리포트 메일 실패: {type(e).__name__}"
+    return _format_emails(run)
+
+
+async def _report_emails_command(settings: Settings) -> int:
+    print(await _report_emails(settings))
+    return 0
 
 
 async def _weekly_reports(settings: Settings, week: date | None = None) -> str:
@@ -411,6 +451,7 @@ def main() -> int:
         "interest-reports", help="관심 단지 주간 리포트를 만들어 알림함에 넣는다 (이미 있는 회원·주는 건너뜀)"
     )
     rr.add_argument("--week", type=date.fromisoformat, help="리포트 주의 월요일 YYYY-MM-DD (기본: 직전에 끝난 주)")
+    sub.add_parser("report-emails", help="알림함에 쌓인 주간 리포트를 이메일로 보낸다 (SMTP 설정이 있을 때)")
     sub.add_parser(
         "worker",
         help="refresh(수집 → 지오코딩 → DB 적재)와 경매·시설·공급면적·정비사업 동기화를 지금 한 번, 이후 매일 실행."
@@ -437,6 +478,8 @@ def main() -> int:
         return asyncio.run(_redevelopment_zones(settings, args.dir))
     if args.command == "interest-reports":
         return asyncio.run(_interest_reports(settings, args.week))
+    if args.command == "report-emails":
+        return asyncio.run(_report_emails_command(settings))
     if args.command == "supply":
         return asyncio.run(_supply(settings, args.max_calls))
     if args.command == "worker":

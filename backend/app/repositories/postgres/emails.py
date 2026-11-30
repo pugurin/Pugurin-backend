@@ -96,6 +96,8 @@ _CLEAR_ADDRESS_IF = text(
 )
 _ADDRESS = text("SELECT report_email, report_email_verified_at FROM users WHERE id = :user AND deleted_at IS NULL")
 _SENDS_SINCE = text("SELECT count(*) FROM email_sends WHERE sent_at > :since")
+_SENDS_SINCE_KIND = text("SELECT count(*) FROM email_sends WHERE sent_at > :since AND kind = :kind")
+_PRUNE_EXPIRED = text("DELETE FROM email_verifications WHERE expires_at < :now")
 _RECORD = text("INSERT INTO email_sends (kind, sent_at) VALUES (:kind, :now)")
 _PRUNE = text("DELETE FROM email_sends WHERE sent_at < :before")
 
@@ -107,6 +109,15 @@ class PostgresEmailRepository:
     async def sends_last_24h(self, now: datetime) -> int:
         async with self._engine.connect() as conn:
             return (await conn.execute(_SENDS_SINCE, {"since": now - SEND_WINDOW})).scalar_one()
+
+    async def sends_last_24h_of_kind(self, kind: str, now: datetime) -> int:
+        async with self._engine.connect() as conn:
+            return (await conn.execute(_SENDS_SINCE_KIND, {"since": now - SEND_WINDOW, "kind": kind})).scalar_one()
+
+    async def prune_expired_verifications(self, now: datetime) -> None:
+        """만료된 인증 대기 행을 지운다. 지우지 않으면 만료된 뒤에도 주소가 남는다."""
+        async with self._engine.begin() as conn:
+            await conn.execute(_PRUNE_EXPIRED, {"now": now})
 
     async def record_send(self, kind: str, now: datetime) -> None:
         async with self._engine.begin() as conn:

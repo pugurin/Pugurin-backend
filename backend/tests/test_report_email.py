@@ -279,3 +279,16 @@ async def test_concurrent_run_is_refused_while_lock_is_held(engine):
     assert run.sent == 0 and run.stopped == "다른 발송이 진행 중"
     assert sender.sent == []
     assert (await send(engine, sender)).sent == 1  # 잠금이 풀리면 보낸다
+
+
+def test_report_lock_key_differs_from_ingestion_locks():
+    # 같은 advisory lock 번호를 쓰면 경매·시설 등 동기화와 메일 발송이 서로를 막는다
+    from app.ingestion.auctions import AUCTION_LOCK_KEY
+    from app.ingestion.facilities import FACILITY_LOCK_KEY
+    from app.ingestion.load import LOAD_LOCK_KEY
+    from app.ingestion.redevelopment import REDEVELOPMENT_LOCK_KEY
+    from app.ingestion.supply import SUPPLY_LOCK_KEY
+    from app.services.report_email import REPORT_LOCK_KEY
+
+    others = {LOAD_LOCK_KEY, AUCTION_LOCK_KEY, FACILITY_LOCK_KEY, REDEVELOPMENT_LOCK_KEY, SUPPLY_LOCK_KEY}
+    assert REPORT_LOCK_KEY not in others

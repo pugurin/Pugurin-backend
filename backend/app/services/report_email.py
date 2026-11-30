@@ -17,9 +17,9 @@ from app.services.email_render import report_email
 
 log = logging.getLogger(__name__)
 
-REPORT_LOCK_KEY = (
-    3800_0002  # 일간·주간 워커가 겹쳐 돌아도 하루 상한을 넘기지 않게 발송을 하나로 세운다(LOAD_LOCK_KEY와 다른 값)
-)
+# 일간·주간 워커가 겹쳐 돌아도 하루 상한을 넘기지 않게 발송을 하나로 세운다.
+# 수집·동기화 잠금(3800_0001~0004)과 겹치지 않는 값이어야 서로를 막지 않는다
+REPORT_LOCK_KEY = 3800_0005
 REPORT_MAX_AGE = timedelta(days=7)  # 지난주 리포트를 늦게 보내지 않는다
 SEND_RECORD_KEEP = timedelta(days=7)
 

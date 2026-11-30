@@ -12,7 +12,7 @@ from app.adapters.email import EmailAuthError, OutgoingEmail
 from app.core.email_token import token_matches
 from app.db import migrate
 from app.db.engine import make_engine
-from app.services.report_email import EmailRun, send_report_emails
+from app.services.report_email import REPORT_LOCK_KEY, EmailRun, send_report_emails
 from tests.conftest import create_database
 from tests.fakes.email import FakeSender
 
@@ -264,3 +264,18 @@ async def test_expired_pending_rows_are_pruned(engine):
     async with engine.connect() as conn:
         left = (await conn.execute(text("SELECT user_id FROM email_verifications"))).scalars().all()
     assert left == [alive]
+
+
+async def test_concurrent_run_is_refused_while_lock_is_held(engine):
+    """다른 발송이 돌고 있으면(잠금을 쥐고 있으면) 한 통도 보내지 않고 멈춘다."""
+    await member(engine, "a@b.com")
+    sender = FakeSender()
+    async with engine.connect() as other:
+        assert (await other.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": REPORT_LOCK_KEY})).scalar()
+        try:
+            run = await send(engine, sender)
+        finally:
+            await other.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": REPORT_LOCK_KEY})
+    assert run.sent == 0 and run.stopped == "다른 발송이 진행 중"
+    assert sender.sent == []
+    assert (await send(engine, sender)).sent == 1  # 잠금이 풀리면 보낸다

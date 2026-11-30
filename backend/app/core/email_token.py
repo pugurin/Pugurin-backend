@@ -6,7 +6,9 @@ from uuid import UUID
 
 
 def unsubscribe_token(secret: str, user_id: UUID, email: str) -> str:
-    return hmac.new(secret.encode(), f"{user_id}:{email}".encode(), hashlib.sha256).hexdigest()
+    # JWT 비밀을 그대로 쓰지 않고 용도별 키를 파생한다
+    key = hmac.new(secret.encode(), b"unsubscribe", hashlib.sha256).digest()
+    return hmac.new(key, f"{user_id}:{email}".encode(), hashlib.sha256).hexdigest()
 
 
 def token_matches(secret: str, user_id: UUID, email: str, token: str) -> bool:

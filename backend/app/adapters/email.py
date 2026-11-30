@@ -55,9 +55,11 @@ class GmailSmtpSender:
             smtp.send_message(mail)
 
     async def send(self, message: OutgoingEmail) -> None:
-        mail = self._build(message)
         try:
+            mail = self._build(message)  # 잘못된 헤더 값은 ValueError를 낸다
             await asyncio.to_thread(self._send_blocking, mail)
+        except ValueError as e:
+            raise EmailSendError("메일 헤더 값이 올바르지 않습니다") from e
         except smtplib.SMTPAuthenticationError as e:
             raise EmailAuthError("SMTP 로그인에 실패했습니다") from e
         except (smtplib.SMTPException, OSError) as e:

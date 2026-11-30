@@ -42,6 +42,7 @@ class StartResult(StrEnum):
 class AttemptOutcome(StrEnum):
     VERIFIED = "verified"
     WRONG = "wrong"
+    WEEKLY_OFF = "weekly_off"  # 확인하는 사이 리포트 받기가 꺼졌다(주소를 저장하지 않는다)
     EXPIRED = "expired"  # 대기 행이 없거나 10분이 지났거나 5번 틀려서 지워졌다
 
 
@@ -85,7 +86,11 @@ _LOCK_PENDING = text(
 _BUMP = text("UPDATE email_verifications SET attempts = attempts + 1 WHERE user_id = :user")
 _DELETE_PENDING = text("DELETE FROM email_verifications WHERE user_id = :user")
 _SAVE_ADDRESS = text(
-    "UPDATE users SET report_email = :email, report_email_verified_at = :now WHERE id = :user AND deleted_at IS NULL"
+    """
+    UPDATE users SET report_email = :email, report_email_verified_at = :now
+    WHERE id = :user AND deleted_at IS NULL AND coalesce((settings->>'weekly_report')::boolean, true)
+    RETURNING 1
+    """
 )
 _CLEAR_ADDRESS = text("UPDATE users SET report_email = NULL, report_email_verified_at = NULL WHERE id = :user")
 _CLEAR_ADDRESS_IF = text(
@@ -172,8 +177,10 @@ class PostgresEmailRepository:
             if row is None or row.expires_at <= now:
                 return AttemptResult(AttemptOutcome.EXPIRED)
             if hmac.compare_digest(row.code_hash, code_hash):
-                await conn.execute(_SAVE_ADDRESS, {"user": user_id, "email": row.email, "now": now})
+                saved = await conn.execute(_SAVE_ADDRESS, {"user": user_id, "email": row.email, "now": now})
                 await conn.execute(_DELETE_PENDING, {"user": user_id})
+                if saved.first() is None:
+                    return AttemptResult(AttemptOutcome.WEEKLY_OFF)
                 return AttemptResult(AttemptOutcome.VERIFIED)
             if row.attempts + 1 >= MAX_ATTEMPTS:
                 await conn.execute(_DELETE_PENDING, {"user": user_id})

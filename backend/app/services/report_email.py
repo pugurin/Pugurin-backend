@@ -17,6 +17,9 @@ from app.services.email_render import report_email
 
 log = logging.getLogger(__name__)
 
+REPORT_LOCK_KEY = (
+    3800_0002  # 일간·주간 워커가 겹쳐 돌아도 하루 상한을 넘기지 않게 발송을 하나로 세운다(LOAD_LOCK_KEY와 다른 값)
+)
 REPORT_MAX_AGE = timedelta(days=7)  # 지난주 리포트를 늦게 보내지 않는다
 SEND_RECORD_KEEP = timedelta(days=7)
 
@@ -41,6 +44,8 @@ _CLAIM = text(
     RETURNING n.user_id, n.title, n.payload, u.report_email AS email
     """
 )
+_TRY_LOCK = text("SELECT pg_try_advisory_lock(:k)")
+_UNLOCK = text("SELECT pg_advisory_unlock(:k)")
 _RELEASE = text("UPDATE notifications SET emailed_at = NULL WHERE id = :id")
 
 
@@ -61,6 +66,30 @@ async def send_report_emails(
     public_web_url: str,
     report_quota: int = 350,
     daily_cap: int = 400,
+) -> EmailRun:
+    # 세션 잠금이라 커밋해도 유지된다. 발송 내내 트랜잭션을 열어 두지 않는다
+    async with engine.connect() as lock:
+        if not (await lock.execute(_TRY_LOCK, {"k": REPORT_LOCK_KEY})).scalar():
+            return EmailRun(sent=0, failed=0, left=0, stopped="다른 발송이 진행 중")
+        await lock.commit()
+        try:
+            return await _send(
+                engine, sender, now, secret, public_web_url, report_quota=report_quota, daily_cap=daily_cap
+            )
+        finally:
+            await lock.execute(_UNLOCK, {"k": REPORT_LOCK_KEY})
+            await lock.commit()
+
+
+async def _send(
+    engine: AsyncEngine,
+    sender: EmailSender,
+    now: datetime,
+    secret: str,
+    public_web_url: str,
+    *,
+    report_quota: int,
+    daily_cap: int,
 ) -> EmailRun:
     repo = PostgresEmailRepository(engine)
     await repo.prune_sends(now - SEND_RECORD_KEEP)

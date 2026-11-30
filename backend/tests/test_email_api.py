@@ -134,7 +134,25 @@ def test_address_is_trimmed_and_lowercased(env):
     assert env.verify(env.last_code()).json()["data"]["email"]["address"] == "a@b.com"
 
 
-@pytest.mark.parametrize("address", ["nope", "a@b", "a b@c.com", "a" * 250 + "@b.com", ""])
+@pytest.mark.parametrize(
+    "address",
+    [
+        "nope",
+        "a@b",
+        "a b@c.com",
+        "a" * 250 + "@b.com",
+        "",
+        "a@b.com,c@d.com",
+        "a@b.com;c@d.com",
+        "<a@b.com>",
+        'a"b@c.com',
+        "(a)@b.com",
+        "a[1]@b.com",
+        "a\\b@c.com",
+        "a@b.com\nBcc: x@y.com",
+        "a\x00@b.com",
+    ],
+)
 def test_bad_or_long_address_is_400(env, address):
     r = env.request(address)
     assert r.status_code == 400
@@ -286,6 +304,27 @@ def test_weekly_off_blocks_code_request_and_verify(env):
     env.c.put(f"{URL}/settings", json={"weekly_report": True})
     env.clock.advance(seconds=60)
     assert env.request("b@b.com").status_code == 204  # 다시 켜면 새로 인증할 수 있다
+
+
+def test_verify_racing_with_weekly_off_does_not_store_address(env):
+    """요청과 인증 사이에 DB에서 수신이 꺼지면(설정 확인을 지난 뒤의 경합) 주소를 저장하지 않는다."""
+    assert env.request("race@b.com").status_code == 204
+    code = env.last_code()
+    from app.repositories.postgres.emails import AttemptOutcome, PostgresEmailRepository
+    from app.services.email_service import code_hash
+
+    (row,) = env.rows("SELECT user_id AS id FROM email_verifications WHERE email = :e", e="race@b.com")
+    env.rows("UPDATE users SET settings = jsonb_build_object('weekly_report', false) WHERE id = :i", i=row.id)
+
+    async def run():
+        engine = make_engine(env.url)
+        try:
+            return await PostgresEmailRepository(engine).attempt(row.id, code_hash(row.id, code), env.clock())
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(run()).outcome is AttemptOutcome.WEEKLY_OFF
+    assert env.rows("SELECT report_email FROM users WHERE id = :i", i=row.id)[0].report_email is None
 
 
 def test_deleting_pending_does_not_reset_resend_wait(env):

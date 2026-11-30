@@ -22,7 +22,9 @@ from app.services.email_render import verify_email
 
 DAILY_CAP = 400  # 지난 24시간 발송 총량(리포트는 이 중 350까지, 코드는 전부)
 ADDRESS_MAX = 254
-ADDRESS_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# 헤더 주입·다중 수신자가 될 수 있는 문자(, ; < > " ( ) [ ] \)와 공백·제어 문자는 주소에 허용하지 않는다
+_BAD = r"@\s,;<>\"()\[\]\\\x00-\x1f\x7f"
+ADDRESS_PATTERN = re.compile(rf"^[^{_BAD}]+@[^{_BAD}]+\.[^{_BAD}]+$")
 
 UNAVAILABLE = "이메일 리포트는 아직 쓸 수 없어요"
 BUSY = "잠시 후 다시 시도해 주세요"
@@ -97,6 +99,8 @@ class EmailService:
         result = await repo.attempt(user_id, code_hash(user_id, code.strip()), now)
         if result.outcome is AttemptOutcome.EXPIRED:
             raise AppError(ErrorCode.EXPIRED, EXPIRED)
+        if result.outcome is AttemptOutcome.WEEKLY_OFF:
+            raise validation_error("weekly_report", TURN_ON_FIRST)
         if result.outcome is AttemptOutcome.WRONG:
             raise validation_error("code", f"코드가 맞지 않아요. {result.remaining}번 더 시도할 수 있어요")
         return await repo.status(user_id, now)

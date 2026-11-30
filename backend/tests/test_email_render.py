@@ -105,6 +105,11 @@ def test_verify_email_has_code_and_expiry():
 
 def test_unsubscribe_token_matches_only_same_user_and_email():
     t = unsubscribe_token("s" * 32, UID, "a@b.com")
+    import hashlib
+    import hmac
+
+    key = hmac.new(b"s" * 32, b"unsubscribe", hashlib.sha256).digest()  # 용도별 키(JWT 비밀을 그대로 쓰지 않는다)
+    assert t == hmac.new(key, f"{UID}:a@b.com".encode(), hashlib.sha256).hexdigest()
     assert token_matches("s" * 32, UID, "a@b.com", t)
     assert not token_matches("s" * 32, UID, "c@d.com", t)
     assert not token_matches("s" * 32, OTHER, "a@b.com", t)
@@ -189,3 +194,11 @@ async def test_gmail_sender_maps_errors(fake_smtp):
     fake_smtp.connect_error = OSError("down")
     with pytest.raises(EmailSendError):
         await sender.send(MESSAGE)
+
+
+@pytest.mark.anyio
+async def test_gmail_sender_maps_bad_header_value_to_send_error(fake_smtp):
+    bad = OutgoingEmail("a@b.com", "제목", "본문", "<p>본문</p>", {"List-Unsubscribe": "<x>\r\nBcc: z@z.com"})
+    with pytest.raises(EmailSendError):
+        await GmailSmtpSender("op@gmail.com", "pw").send(bad)
+    assert fake_smtp.sent == []

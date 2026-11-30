@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI
 
+from app.adapters.email import EmailSender
 from app.adapters.oauth import OAuthProvider, SocialUnlinker
 from app.core import access_log, log_retention
 from app.core.config import Settings
@@ -70,6 +71,7 @@ def create_app(
     station_search: StationSearch | None = None,
     school_search: SchoolSearch | None = None,
     transit_source: TransitSource | None = None,
+    email_sender: EmailSender | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     # 접속 기록(IP·요청 경로)은 최대 14일만 남긴다(개인정보처리방침)
@@ -88,6 +90,7 @@ def create_app(
         station_search=station_search,
         transit_source=transit_source,
         school_search=school_search,
+        email_sender=email_sender,
     )
 
     @asynccontextmanager

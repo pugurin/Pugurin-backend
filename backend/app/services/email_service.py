@@ -1,0 +1,100 @@
+"""리포트 받을 이메일 주소 인증. 6자리 코드를 메일로 보내고, 맞게 입력하면 주소를 저장한다."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import secrets
+from uuid import UUID
+
+from app.adapters.email import EmailSender, EmailSendError
+from app.core.dates import Clock
+from app.core.errors import AppError, ErrorCode, source_unavailable, validation_error
+from app.repositories.postgres.emails import (
+    MAX_CODES_PER_DAY,
+    AttemptOutcome,
+    EmailStatus,
+    PostgresEmailRepository,
+    StartResult,
+)
+from app.services.email_render import verify_email
+
+DAILY_CAP = 400  # 지난 24시간 발송 총량(리포트는 이 중 350까지, 코드는 전부)
+ADDRESS_MAX = 254
+ADDRESS_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+UNAVAILABLE = "이메일 리포트는 아직 쓸 수 없어요"
+BUSY = "잠시 후 다시 시도해 주세요"
+EXPIRED = "코드가 만료됐어요. 새 코드를 받아 주세요"
+
+
+def code_hash(user_id: UUID, code: str) -> str:
+    return hashlib.sha256(f"{user_id}:{code}".encode()).hexdigest()
+
+
+class EmailService:
+    def __init__(
+        self,
+        repo: PostgresEmailRepository | None,
+        sender: EmailSender | None,
+        clock: Clock,
+        secret: str,
+        public_web_url: str,
+    ):
+        self._repo = repo
+        self._sender = sender
+        self._clock = clock
+        self._secret = secret
+        self._public_web_url = public_web_url
+
+    @property
+    def available(self) -> bool:
+        return self._repo is not None and self._sender is not None
+
+    def _ready(self) -> tuple[PostgresEmailRepository, EmailSender]:
+        if self._repo is None or self._sender is None:
+            raise source_unavailable(UNAVAILABLE)
+        return self._repo, self._sender
+
+    async def status(self, user_id: UUID) -> EmailStatus:
+        if self._repo is None:
+            return EmailStatus(None, False, None)
+        return await self._repo.status(user_id, self._clock())
+
+    async def request_code(self, user_id: UUID, email: str) -> None:
+        repo, sender = self._ready()
+        address = email.strip().lower()
+        if len(address) > ADDRESS_MAX or not ADDRESS_PATTERN.match(address):
+            raise validation_error("email", "이메일 주소를 확인해 주세요")
+        now = self._clock()
+        if await repo.sends_last_24h(now) >= DAILY_CAP:
+            raise source_unavailable(BUSY)
+        code = f"{secrets.randbelow(10**6):06d}"
+        message = verify_email(address, code)
+
+        async def deliver() -> None:
+            try:
+                await sender.send(message)
+            except EmailSendError as e:
+                raise source_unavailable("메일을 보내지 못했어요. 잠시 후 다시 시도해 주세요") from e
+
+        result = await repo.start_verification(user_id, address, code_hash(user_id, code), now, deliver)
+        if result is StartResult.TOO_SOON:
+            raise AppError(ErrorCode.RATE_LIMITED, "코드는 60초 뒤에 다시 받을 수 있어요")
+        if result is StartResult.DAILY_LIMIT:
+            raise AppError(ErrorCode.RATE_LIMITED, f"인증 코드는 하루 {MAX_CODES_PER_DAY}번까지 받을 수 있어요")
+        await repo.record_send("verify", now)
+
+    async def verify(self, user_id: UUID, code: str) -> EmailStatus:
+        repo, _ = self._ready()
+        now = self._clock()
+        result = await repo.attempt(user_id, code_hash(user_id, code.strip()), now)
+        if result.outcome is AttemptOutcome.EXPIRED:
+            raise AppError(ErrorCode.EXPIRED, EXPIRED)
+        if result.outcome is AttemptOutcome.WRONG:
+            raise validation_error("code", f"코드가 맞지 않아요. {result.remaining}번 더 시도할 수 있어요")
+        return await repo.status(user_id, now)
+
+    async def forget(self, user_id: UUID) -> None:
+        repo, _ = self._ready()
+        await repo.forget(user_id)

@@ -79,6 +79,8 @@ def test_openapi_schema_builds_for_all_endpoints(client):
         f"{API}/notifications/{{notification_id}}",
         f"{API}/notifications/read",
         f"{API}/notifications/settings",
+        f"{API}/notifications/email",
+        f"{API}/notifications/email/verify",
         f"{API}/transit/routes",
         f"{API}/auth/oauth/{{provider}}",
         f"{API}/auth/signup",

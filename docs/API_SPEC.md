@@ -1394,11 +1394,25 @@
 | GET | `/notifications` | 필요 | 알림 목록 (최신순, `page`·`page_size`≤50). `meta.unread_count` 포함 (구현됨) |
 | GET | `/notifications/{id}` | 필요 | 한 통 (`payload` 포함). 남의 알림·없는 id는 `404` (구현됨) |
 | POST | `/notifications/read` | 필요 | 읽음 처리 `{ "ids": ["uuid"] }` 또는 `{ "all": true }` (`204`, 구현됨) |
-| GET | `/notifications/settings` | 필요 | 주간 리포트 받기 설정 `{ "data": { "weekly_report": true } }` (키가 없으면 true, 구현됨) |
-| PUT | `/notifications/settings` | 필요 | 켜고 끄기 `{ "weekly_report": false }` → 같은 모양으로 응답. 다른 키는 `422` (구현됨) |
+| GET | `/notifications/settings` | 필요 | 주간 리포트 받기 설정 (키가 없으면 true, 구현됨). 아래 응답 |
+| PUT | `/notifications/settings` | 필요 | 켜고 끄기 `{ "weekly_report": false }` → GET과 같은 모양으로 응답. 다른 키는 `422` (구현됨). 끄면 저장된 이메일 주소와 인증 대기도 지운다 |
+| POST | `/notifications/email` | 필요 | 이메일 인증 코드 보내기 `{ "email": "a@b.com" }` → `204` |
+| POST | `/notifications/email/verify` | 필요 | 코드 확인 `{ "code": "123456" }` → `200`(GET settings와 같은 모양) |
+| DELETE | `/notifications/email` | 필요 | 저장된 주소와 인증 대기를 지움 → `204` |
 | PUT | `/devices/{device_id}` | 필요 | 푸시 토큰 등록/갱신 `{ "push_token": "string", "platform": "ios\|android" }` |
 | DELETE | `/devices/{device_id}` | 필요 | 푸시 토큰 해제 |
 
+- 이메일 리포트 ([`EMAIL_REPORT.md`](./EMAIL_REPORT.md)). 세 이메일 경로 모두 `Cache-Control: private, no-cache`
+  ```json
+  { "data": { "weekly_report": true, "email_available": true,
+              "email": { "address": "a@b.com", "verified": true },
+              "pending_email": null } }
+  ```
+  - `email_available`: 서버에 메일 발송 계정(`PUGURIN_SMTP_USER`·`PUGURIN_SMTP_PASSWORD`)이 있는지. 없으면 세 쓰기 경로는 `503 SOURCE_UNAVAILABLE`
+  - `email`: 인증을 마친 주소(리포트를 받는 곳). `pending_email`: 코드를 보냈지만 인증 전인 주소(10분 안). 새 주소로 다시 인증해도 마치기 전까지는 원래 주소로 받는다
+  - 주소는 앞뒤 공백을 떼고 소문자로 저장한다. 형식이 틀리거나 254자를 넘으면 `400`
+  - 코드는 6자리 숫자, 10분 유효. 다시 받기는 60초 뒤부터, 회원당 하루 5번까지이며 넘으면 `429 RATE_LIMITED`. 서버 하루 발송 상한(400통)에 걸리거나 메일을 못 보내면 `503`
+  - 코드가 틀리면 `400`(남은 횟수가 메시지에 있다). 만료됐거나 5번 틀려 대기가 지워졌거나 대기가 없으면 `410 EXPIRED`
 - 알림 목록 항목: `id`, `kind`, `period_start`(리포트 주의 월요일), `title`, `summary`, `read_at`, `created_at`. 상세는 여기에 `payload`가 붙는다. 응답은 `Cache-Control: private, no-cache`
 - 주간 리포트는 매주 월요일 08:00 KST에 worker가 만든다. 지난주(월~일)에 끝난 수집까지 들어가며, 월요일 04:00 수집은 다음 주 것이라 반영되지 않는다(마지막 반영 수집은 일요일 04:00). 관심 단지가 있고 `weekly_report`를 끄지 않은 회원에게만, 같은 주·회원은 한 통만, 90일 지나면 지운다 ([`INTEREST_COMPLEX_REPORT.md`](./INTEREST_COMPLEX_REPORT.md))
 - 푸시 토큰은 경로가 아니라 **body**로 받는다 (경로는 `X-Device-Id`와 같은 device_id)

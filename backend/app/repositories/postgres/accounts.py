@@ -113,6 +113,14 @@ class PostgresAccountRepository:
                 nickname=nickname,
                 settings=json.dumps(settings or {}),
             )
+            # 주간 리포트를 끄면 받는 주소와 인증 대기 행을 같은 트랜잭션에서 지운다.
+            # 다시 켜도 주소는 돌아오지 않는다(새로 인증해야 한다)
+            if row and settings and settings.get("weekly_report") is False:
+                await conn.execute(
+                    text("UPDATE users SET report_email = NULL, report_email_verified_at = NULL WHERE id = :id"),
+                    {"id": user_id},
+                )
+                await conn.execute(text("DELETE FROM email_verifications WHERE user_id = :id"), {"id": user_id})
         return _account(row) if row else None
 
     async def withdraw(self, user_id: UUID, *, now: datetime) -> list[tuple[SocialProvider, str]]:
@@ -128,7 +136,8 @@ class PostgresAccountRepository:
                 text(
                     """
                     UPDATE users SET nickname = :withdrawn, provider = NULL, marketing_push = false,
-                                     marketing_consented_at = NULL, settings = '{}', deleted_at = :now
+                                     marketing_consented_at = NULL, settings = '{}', deleted_at = :now,
+                                     report_email = NULL, report_email_verified_at = NULL
                     WHERE id = :id AND deleted_at IS NULL
                     """
                 ),
@@ -152,6 +161,8 @@ class PostgresAccountRepository:
             await conn.execute(text("DELETE FROM user_identities WHERE user_id = :id"), {"id": user_id})
             # 사용자 행은 익명화만 하고 남기므로(ON DELETE CASCADE가 안 걸린다) 관심 목록은 직접 지운다
             await conn.execute(text("DELETE FROM user_interests WHERE user_id = :id"), {"id": user_id})
+            # 인증 대기 중인 주소도 남기지 않는다(같은 이유로 ON DELETE CASCADE가 안 걸린다)
+            await conn.execute(text("DELETE FROM email_verifications WHERE user_id = :id"), {"id": user_id})
             await conn.execute(text("DELETE FROM notifications WHERE user_id = :id"), {"id": user_id})
             # 탈퇴하면 refresh token은 폐기 표시가 아니라 행을 지운다(기기 ID 등도 남기지 않는다)
             await conn.execute(text("DELETE FROM refresh_tokens WHERE user_id = :id"), {"id": user_id})

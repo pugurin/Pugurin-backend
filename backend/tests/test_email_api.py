@@ -269,3 +269,18 @@ def test_requires_login(email_db):
     c, _, _ = make_env(email_db)
     with c:
         assert c.post(f"{URL}/email", json={"email": "a@b.com"}).status_code == 401
+
+
+def test_weekly_off_blocks_code_request_and_verify(env):
+    env.request("a@b.com")
+    code = env.last_code()
+    env.c.put(f"{URL}/settings", json={"weekly_report": False})
+    sent = len(env.sender.sent)
+    for r in (env.request("b@b.com"), env.verify(code)):
+        assert r.status_code == 400
+        assert r.json()["error"]["code"] == "VALIDATION_ERROR"
+        assert r.json()["error"]["message"] == "주간 리포트 받기를 먼저 켜 주세요"
+    assert len(env.sender.sent) == sent
+    assert env.settings()["pending_email"] is None
+    env.c.put(f"{URL}/settings", json={"weekly_report": True})
+    assert env.request("b@b.com").status_code == 204  # 다시 켜면 새로 인증할 수 있다

@@ -25,6 +25,7 @@ ADDRESS_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 UNAVAILABLE = "이메일 리포트는 아직 쓸 수 없어요"
 BUSY = "잠시 후 다시 시도해 주세요"
+TURN_ON_FIRST = "주간 리포트 받기를 먼저 켜 주세요"
 EXPIRED = "코드가 만료됐어요. 새 코드를 받아 주세요"
 
 
@@ -61,8 +62,10 @@ class EmailService:
             return EmailStatus(None, False, None)
         return await self._repo.status(user_id, self._clock())
 
-    async def request_code(self, user_id: UUID, email: str) -> None:
+    async def request_code(self, user_id: UUID, email: str, *, weekly_report: bool) -> None:
         repo, sender = self._ready()
+        if not weekly_report:  # 받지 않는 회원의 주소는 갖고 있지 않는다
+            raise validation_error("weekly_report", TURN_ON_FIRST)
         address = email.strip().lower()
         if len(address) > ADDRESS_MAX or not ADDRESS_PATTERN.match(address):
             raise validation_error("email", "이메일 주소를 확인해 주세요")
@@ -85,8 +88,10 @@ class EmailService:
             raise AppError(ErrorCode.RATE_LIMITED, f"인증 코드는 하루 {MAX_CODES_PER_DAY}번까지 받을 수 있어요")
         await repo.record_send("verify", now)
 
-    async def verify(self, user_id: UUID, code: str) -> EmailStatus:
+    async def verify(self, user_id: UUID, code: str, *, weekly_report: bool) -> EmailStatus:
         repo, _ = self._ready()
+        if not weekly_report:
+            raise validation_error("weekly_report", TURN_ON_FIRST)
         now = self._clock()
         result = await repo.attempt(user_id, code_hash(user_id, code.strip()), now)
         if result.outcome is AttemptOutcome.EXPIRED:

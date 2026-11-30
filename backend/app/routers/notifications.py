@@ -95,7 +95,9 @@ async def put_report_settings(
 @router.post("/notifications/email", status_code=status.HTTP_204_NO_CONTENT, summary="이메일 인증 코드 보내기")
 async def request_email_code(body: EmailIn, user: CurrentUser, container: ContainerDep, response: Response) -> None:
     response.headers["Cache-Control"] = PRIVATE
-    await container.email_service.request_code(user.id, body.email)
+    await container.email_service.request_code(
+        user.id, body.email, weekly_report=user.settings.get("weekly_report", True)
+    )
 
 
 @router.post("/notifications/email/verify", response_model=ReportSettingsResponse, summary="이메일 인증 코드 확인")
@@ -103,7 +105,7 @@ async def verify_email_code(
     body: EmailVerifyIn, user: CurrentUser, container: ContainerDep, response: Response
 ) -> ReportSettingsResponse:
     response.headers["Cache-Control"] = PRIVATE
-    await container.email_service.verify(user.id, body.code)
+    await container.email_service.verify(user.id, body.code, weekly_report=user.settings.get("weekly_report", True))
     return await _settings_response(user, container)
 
 

@@ -6,6 +6,7 @@ from datetime import timedelta
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from app.adapters.email import EmailSender, GmailSmtpSender
 from app.adapters.kakao import KakaoGeocoder
 from app.adapters.oauth import GoogleOAuth, KakaoOAuth, KakaoUnlink, NaverOAuth, OAuthProvider, SocialUnlinker
 from app.adapters.odsay import OdsayClient
@@ -33,6 +34,7 @@ from app.repositories.ports import (
 )
 from app.repositories.postgres.accounts import PostgresAccountRepository
 from app.repositories.postgres.auctions import PostgresAuctionRepository
+from app.repositories.postgres.emails import PostgresEmailRepository
 from app.repositories.postgres.facilities import PostgresFacilityRepository
 from app.repositories.postgres.interests import PostgresInterestRepository
 from app.repositories.postgres.market import PostgresMarketRepository
@@ -43,6 +45,7 @@ from app.services.analysis_service import AnalysisService
 from app.services.auction_service import AuctionService
 from app.services.auth_service import AuthService
 from app.services.complex_service import ComplexService
+from app.services.email_service import EmailService
 from app.services.facility_service import FacilityService
 from app.services.glossary_service import GlossaryService
 from app.services.interest_service import InterestService
@@ -78,6 +81,7 @@ class Container:
     redevelopment_service: RedevelopmentService
     interest_service: InterestService
     notification_service: NotificationService
+    email_service: EmailService
     transit_service: TransitService
     leisure_service: LeisureService
     auth_service: AuthService
@@ -191,8 +195,14 @@ def build_container(
     transit_source: TransitSource | None = None,
     leisure_source: PlaceCounter | None = None,
     leisure_finder: PlaceFinder | None = None,
+    email_sender: EmailSender | None = None,
 ) -> Container:
     as_of = latest_etl_time(clock())
+    # 발송 계정이 설정돼 있을 때만 메일 기능을 켠다(테스트는 가짜 발송기를 넘긴다)
+    if not settings.email_enabled:
+        email_sender = None
+    elif email_sender is None:
+        email_sender = GmailSmtpSender(settings.smtp_user, settings.smtp_password)
     if transit_source is None and settings.odsay_api_key:
         transit_source = OdsayClient(settings.odsay_api_key)
     db_engine = make_engine(settings.database_url) if settings.database_url else None
@@ -272,6 +282,13 @@ def build_container(
         ),  # fmt: skip
         notification_service=NotificationService(
             PostgresNotificationRepository(db_engine) if db_engine else None, clock
+        ),
+        email_service=EmailService(
+            PostgresEmailRepository(db_engine) if db_engine else None,
+            email_sender,
+            clock,
+            settings.jwt_secret,
+            settings.public_web_url,
         ),
         # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable)
         transit_service=TransitService(transit_source, clock),

@@ -512,6 +512,16 @@ CREATE UNIQUE INDEX mv_monthly_stats_key
 | `created_at`, `read_at` | 만든 시각, 읽은 시각(NULL이면 안 읽음) |
 
 - **`UNIQUE (user_id, kind, period_start)`** 라 같은 주를 다시 돌려도 덮지 않는다(멱등). 인덱스 `(user_id, created_at DESC)`.
+
+### 4.6 이메일 리포트 (마이그레이션 0019)
+
+설계는 [`EMAIL_REPORT.md`](./EMAIL_REPORT.md).
+
+- **`users.report_email`, `report_email_verified_at`:** 인증을 마친 리포트 받는 주소와 인증 시각(둘 다 NULL 가능). 탈퇴하거나 `weekly_report`를 끄면 두 열을 NULL로 하고 대기 행도 지운다. 다시 켜도 주소는 돌아오지 않는다.
+- **`users.email_code_sends`, `email_code_window_start`, `email_code_sent_at`:** 회원당 인증 코드 하루 5번·60초 대기 제한을 센다. 대기 행을 지워도 제한이 남게 `users`에 둔다. 탈퇴하면 0·NULL로 되돌린다.
+- **`email_verifications`:** 회원당 최대 1행(`user_id` PK, ON DELETE CASCADE). `email`, `code_hash`(코드 해시), `expires_at`, `attempts`, `sent_at`. 탈퇴는 사용자 행을 익명화만 하므로 탈퇴 트랜잭션에서 직접 지운다.
+- **`notifications.emailed_at`:** 리포트 메일을 보낸 시각(NULL이면 아직 안 보냄). 부분 인덱스 `notifications_email_pending_idx (created_at) WHERE emailed_at IS NULL`.
+- **`email_sends`:** 메일 한 통마다 한 행(`id` identity PK, `kind` `verify`/`report`, `sent_at`). 지난 24시간 행 수로 하루 상한을 센다. 인덱스 `email_sends_sent_at_idx (sent_at)`.
 - 90일이 지난 알림은 지우고, 관심 단지를 해제해도 받은 리포트는 남긴다.
 
 ## 5. 2·3차 테이블 윤곽
@@ -536,7 +546,7 @@ erDiagram
 
 | 테이블 | 단계 | 핵심 컬럼·제약 |
 |---|---|---|
-| `users` | 2 | **구현(0013)** `id uuid`, `nickname`(중복 허용), `role`(buyer/admin), `provider`(가입한 소셜, 탈퇴 시 NULL), `marketing_push`, `marketing_consented_at`, `settings jsonb`(바꾼 값만), `agreed_at`(필수 동의 일시), `created_at`, `deleted_at`. 탈퇴하면 닉네임 "탈퇴한 사용자", 마케팅 동의·설정 비움 |
+| `users` | 2 | **구현(0013)** `id uuid`, `nickname`(중복 허용), `role`(buyer/admin), `provider`(가입한 소셜, 탈퇴 시 NULL), `marketing_push`, `marketing_consented_at`, `settings jsonb`(바꾼 값만), `agreed_at`(필수 동의 일시), `created_at`, `deleted_at`. 탈퇴하면 닉네임 "탈퇴한 사용자", 마케팅 동의·설정 비움. **0019** `report_email`, `report_email_verified_at`(탈퇴·리포트 끄기 때 NULL), `email_code_sends`·`email_code_window_start`·`email_code_sent_at`(인증 코드 발송 제한) |
 | `user_identities` | 2 | **구현(0013)** `(provider, provider_user_id)` PK(**UNIQUE**), `user_id`. 탈퇴하면 행을 지워 같은 소셜 계정으로 재가입하면 새 사용자 |
 | `refresh_tokens` | 2 | **구현(0013)** `token_hash`(SHA-256, UNIQUE), `family_id`(첫 로그인부터 갱신으로 이어진 묶음), `device_id`, `created_at`, `expires_at`, `revoked_at`, `replaced_by`(갱신으로 바뀐 새 토큰). 갱신마다 새 행·이전 행 폐기. 폐기된 토큰 재사용 시 **그 사용자의 refresh token 전체** 폐기(갱신 직후 30초 유예 안의 중복 갱신은 401만). 탈퇴하면 행 삭제 |
 | `signup_tokens` | 2 | **구현(0013)** 두 단계 가입용 `token_hash` PK, `provider`, `provider_user_id`, `profile_nickname`, `expires_at`(10분). 쓰면 지우고, 만료된 것은 새 가입 토큰을 만들 때 지운다 |

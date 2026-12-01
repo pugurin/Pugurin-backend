@@ -126,10 +126,14 @@ def test_weekly_report_setting_roundtrip(notification_db):
         r = c.get(f"{API}/notifications/settings")
         assert r.status_code == 200
         assert r.headers["Cache-Control"] == "private, no-cache"
-        assert r.json() == {"data": {"weekly_report": True}}  # 새 회원은 기본 받음
+        # 새 회원은 기본 받음. 메일 발송 설정이 없는 테스트 앱이라 이메일은 쓸 수 없다
+        assert r.json() == {
+            "data": {"weekly_report": True, "email_available": False, "email": None, "pending_email": None}
+        }
 
         r = c.put(f"{API}/notifications/settings", json={"weekly_report": False})
-        assert (r.status_code, r.json()) == (200, {"data": {"weekly_report": False}})
+        assert r.status_code == 200
+        assert r.json()["data"]["weekly_report"] is False
         assert c.get(f"{API}/notifications/settings").json()["data"]["weekly_report"] is False
         assert c.get(f"{API}/users/me").json()["data"]["settings"]["weekly_report"] is False
 

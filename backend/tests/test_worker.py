@@ -189,3 +189,31 @@ def test_interest_reports_command_runs_generation_for_the_given_week(monkeypatch
     assert cli.main() == 0
     assert seen["week"] == date(2026, 11, 16)
     assert "2026-11-16 주 리포트" in capsys.readouterr().out
+
+
+async def test_weekly_job_appends_the_mail_summary(monkeypatch):
+    from app.ingestion import __main__ as cli
+
+    async def made(settings, week=None):
+        return "리포트 만듦"
+
+    async def mailed(settings):
+        return "리포트 메일: 보냄 2"
+
+    monkeypatch.setattr(cli, "_weekly_reports", made)
+    monkeypatch.setattr(cli, "_report_emails", mailed)
+    assert await cli._weekly_job(object()) == "리포트 만듦\n리포트 메일: 보냄 2"
+
+
+async def test_report_emails_skip_without_smtp_and_never_raise(monkeypatch):
+    from app.core.config import Settings
+    from app.ingestion import __main__ as cli
+
+    assert "SMTP 설정이 없어" in await cli._report_emails(Settings(smtp_user="", smtp_password=""))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(cli, "send_report_emails", boom)
+    settings = Settings(smtp_user="u", smtp_password="p", database_url="postgresql+asyncpg://x/y", jwt_secret="s" * 32)
+    assert "리포트 메일 실패: RuntimeError" in await cli._report_emails(settings)

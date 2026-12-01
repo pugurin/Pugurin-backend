@@ -12,8 +12,8 @@ from app.services.email_render import report_email, verify_email
 
 UID = UUID("11111111-1111-1111-1111-111111111111")
 OTHER = UUID("22222222-2222-2222-2222-222222222222")
-REPORT_URL = "https://pugurin.vercel.app/?report=abc"
-UNSUB_URL = "https://pugurin.vercel.app/api/v1/email/unsubscribe?u=1&token=t"
+REPORT_URL = "https://pugurin.store/?report=abc"
+UNSUB_URL = "https://pugurin.store/api/v1/email/unsubscribe?u=1&token=t"
 
 
 def _block(name, sigungu="남구", dong="대연동", sales=0, auctions=0, kinds=()):
@@ -123,7 +123,7 @@ def test_email_enabled_needs_both_smtp_values():
     assert not Settings(smtp_user="u@gmail.com", **base).email_enabled
     assert not Settings(smtp_password="pw", **base).email_enabled
     assert Settings(smtp_user="u@gmail.com", smtp_password="pw", **base).email_enabled
-    assert Settings(**base).public_web_url == "https://pugurin.vercel.app"
+    assert Settings(**base).public_web_url == "https://pugurin.store"
 
 
 class _FakeSmtp:

@@ -101,7 +101,7 @@
 - `POST /email/unsubscribe?token=…`: 수신을 끈다. 페이지의 확인 버튼과 메일 헤더의 원클릭 수신 거부(RFC 8058)가 둘 다 이 경로를 쓴다.
   - 링크는 `?u={user_id}&token={token}`이고, 토큰은 `key = HMAC-SHA256(jwt_secret, "unsubscribe")`로 용도별 키를 파생한 뒤 `HMAC-SHA256(key, user_id + ":" + email)`의 hex다. `PUGURIN_JWT_SECRET`을 바꾸면 이미 보낸 메일의 수신 거부 링크는 더 이상 맞지 않는다. 토큰의 주소가 지금 저장된 주소와 같을 때만 지운다. 주소를 바꾼 뒤 옛 메일의 링크로는 지워지지 않는다.
   - 결과는 같은 페이지다("수신을 껐어요").
-- 공개 링크는 웹 주소 `https://pugurin.vercel.app/api/v1/...`를 쓴다. Vercel이 `/api`를 백엔드로 넘긴다. 이 주소는 설정 값 `PUGURIN_PUBLIC_WEB_URL`로 둔다.
+- 공개 링크는 웹 주소 `https://pugurin.store/api/v1/...`를 쓴다. Vercel이 `/api`를 백엔드로 넘긴다. 이 주소는 설정 값 `PUGURIN_PUBLIC_WEB_URL`로 둔다.
 
 ## 7. 발송
 

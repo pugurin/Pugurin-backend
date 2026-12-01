@@ -92,7 +92,7 @@ class Settings(BaseSettings):
     # 이메일 리포트(docs/EMAIL_REPORT.md). 운영 Gmail 계정의 SMTP 아이디·앱 비밀번호. 둘 다 있어야 켜진다
     smtp_user: str = ""
     smtp_password: str = ""
-    public_web_url: str = "https://pugurin.vercel.app"  # 메일 링크(리포트·수신 거부)의 기준 주소
+    public_web_url: str = "https://pugurin.store"  # 메일 링크(리포트·수신 거부)의 기준 주소
 
     @property
     def email_enabled(self) -> bool:

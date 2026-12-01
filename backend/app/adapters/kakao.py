@@ -23,6 +23,9 @@ STATION_TIMEOUT_SECONDS = 3.0
 # 키워드 검색은 한 번에 15개, 최대 3쪽(45개)까지만 준다
 KEYWORD_PAGE_SIZE = 15
 KEYWORD_MAX_PAGES = 3
+# 놀거리 검색 한 쪽의 시간 제한과 재시도. 서비스가 업종마다 전체 시간도 따로 자른다
+KEYWORD_TIMEOUT_SECONDS = 5.0
+KEYWORD_RETRIES = 1
 # 장소 사진은 카카오 이미지 검색(웹 문서·블로그 사진) 첫 장. 늦으면 사진 없이 보여 준다
 IMAGE_TIMEOUT_SECONDS = 3.0
 # 이미지 검색 썸네일은 130×130이라 큰 카드엔 흐리다. 같은 카카오 CDN의 가로 656 크기로 바꿔 준다(2026-12-01 확인).
@@ -196,6 +199,7 @@ class KakaoGeocoder:
             {"query": query, "sort": "accuracy", "size": 1},
             retries=0,
             timeout=IMAGE_TIMEOUT_SECONDS,
+            strict=True,
         )
         for doc in body.get("documents", []):
             thumb = doc.get("thumbnail_url") or ""
@@ -207,7 +211,9 @@ class KakaoGeocoder:
         found: dict[str, Place] = {}
         for page in range(1, KEYWORD_MAX_PAGES + 1):
             params = {**where, "query": query, "sort": "distance", "size": KEYWORD_PAGE_SIZE, "page": page}
-            body = await self._get_json(self._keyword_url, params)
+            body = await self._get_json(
+                self._keyword_url, params, retries=KEYWORD_RETRIES, timeout=KEYWORD_TIMEOUT_SECONDS, strict=True
+            )
             for doc in body.get("documents", []):
                 if _in_category(doc, category) and (p := _place(doc)) and p.id not in found:
                     found[p.id] = p
@@ -226,8 +232,10 @@ class KakaoGeocoder:
         return (await self._get_json(url, params, retries=retries, timeout=timeout)).get("documents", [])
 
     async def _get_json(
-        self, url: str, params: dict, *, retries: int | None = None, timeout: float | None = None
+        self, url: str, params: dict, *, retries: int | None = None, timeout: float | None = None, strict: bool = False
     ) -> dict:
+        """strict: 4xx·JSON이 아닌 응답을 SourceUnavailable로 올린다(빈 결과로 캐시되지 않게).
+        아니면 4xx는 빈 결과({})다(주소·역 검색의 예전 동작)."""
         last: Exception | None = None
         retries = self._retries if retries is None else retries
         extra = {} if timeout is None else {"timeout": timeout}
@@ -248,9 +256,14 @@ class KakaoGeocoder:
                 if code >= 500:
                     last = SourceUnavailable(f"카카오 서버 오류(HTTP {code})")
                 elif code >= 400:
+                    if strict:
+                        raise SourceUnavailable(f"카카오 요청 거부(HTTP {code})")
                     return {}
                 else:
-                    return response.json()
+                    try:
+                        return response.json()
+                    except ValueError as e:
+                        raise SourceUnavailable("카카오 응답이 JSON이 아님") from e
             if attempt < retries:
                 await self._sleep(self._backoff * 2**attempt)
         raise SourceUnavailable(f"카카오 호출 실패: {last}") from last

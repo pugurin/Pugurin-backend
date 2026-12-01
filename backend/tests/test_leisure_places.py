@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.adapters.kakao import KakaoGeocoder, Place, PlaceImage, PlaceList
+from app.adapters.molit.types import QuotaExceeded, SourceAuthError
 from app.core.geo import BBox
 from app.repositories.ports import SourceUnavailable
 from app.services.leisure_service import KEYWORDS, LeisureKind, LeisureService, UnavailableReason
@@ -190,13 +191,20 @@ def test_images_are_cached_per_place_including_misses():
     assert len(finder.image_calls) == 2
 
 
-def test_failed_kinds_are_listed_and_not_cached():
+def test_failed_kinds_are_listed_and_retried_after_a_minute():
     finder = FakeFinder({"PC방": PlaceList([p("1", 35.16)], capped=False)}, fail={"노래방"})
-    s = service(finder)
-    r = asyncio.run(s.places(AREA, [LeisureKind.pc_room, LeisureKind.karaoke], 0, 20))
+    now = [0.0]
+    s = LeisureService(None, lambda: FIXED_NOW, monotonic=lambda: now[0], finder=finder)
+    kinds = [LeisureKind.pc_room, LeisureKind.karaoke]
+    r = asyncio.run(s.places(AREA, kinds, 0, 20))
     assert r.unavailable_kinds == {LeisureKind.karaoke}
     assert r.unavailable_reason is None
-    asyncio.run(s.places(AREA, [LeisureKind.pc_room, LeisureKind.karaoke], 0, 20))
+    # 쪽을 넘기는 동안(1분 안)은 같은 결과를 줘서 순서·total이 바뀌지 않는다
+    now[0] = 30
+    assert asyncio.run(s.places(AREA, kinds, 0, 20)).unavailable_kinds == {LeisureKind.karaoke}
+    assert finder.place_calls.count("노래방") == 1
+    now[0] = 61
+    asyncio.run(s.places(AREA, kinds, 0, 20))
     assert finder.place_calls.count("노래방") == 2
     assert finder.place_calls.count("PC방") == 1
 
@@ -206,6 +214,103 @@ def test_without_a_key_or_when_everything_fails_it_says_source_unavailable(finde
     r = asyncio.run(service(finder).places(AREA, [], 0, 20))
     assert (r.items, r.unavailable_reason) == ([], UnavailableReason.source_unavailable)
     assert r.unavailable_kinds == set(LeisureKind)
+
+
+def test_a_small_map_move_reuses_the_cache_and_keeps_only_places_inside():
+    finder = FakeFinder({"PC방": PlaceList([p("in", 35.16), p("out", 35.1725)], capped=False)})
+    s = service(finder)
+    r = asyncio.run(s.places(AREA, [LeisureKind.pc_room], 0, 20))
+    assert [i.place.id for i in r.items] == ["in"]  # 격자로 넓혀 찾았어도 요청 범위 밖은 뺀다
+    finder.place_calls.clear()
+    start = BBox(129.1512, 35.1531, 129.1688, 35.1649)
+    asyncio.run(s.places(start, [LeisureKind.pc_room], 0, 20))
+    moved = BBox(129.1517, 35.1531, 129.1693, 35.1649)  # 동쪽으로 50m쯤 옮김(같은 격자 안)
+    asyncio.run(s.places(moved, [LeisureKind.pc_room], 0, 20))
+    assert finder.place_calls == ["PC방"]  # start에서 한 번, moved는 캐시
+
+
+def test_kakao_is_asked_with_the_grid_rect():
+    seen = []
+
+    class Spy(FakeFinder):
+        async def places_in_rect(self, query, category, rect, center):
+            seen.append(rect)
+            return await super().places_in_rect(query, category, rect, center)
+
+    asyncio.run(service(Spy()).places(BBox(129.1512, 35.1531, 129.1688, 35.1649), [LeisureKind.pc_room], 0, 20))
+    assert seen == [(129.15, 35.15, 129.17, 35.165)]
+
+
+def test_offset_past_the_end_is_an_empty_page():
+    finder = FakeFinder({"PC방": PlaceList([p("1", 35.16)], capped=False)})
+    r = asyncio.run(service(finder).places(AREA, [LeisureKind.pc_room], 50, 20))
+    assert (r.items, r.total) == ([], 1)
+
+
+def test_quota_error_pauses_list_and_photo_calls():
+    finder = FakeFinder({"PC방": PlaceList([p("1", 35.16)], capped=False)}, fail={"노래방"})
+
+    async def quota(*_):
+        raise QuotaExceeded("한도")
+
+    finder.places_in_rect_original = finder.places_in_rect
+
+    async def places(query, category, rect, center):
+        if query == "노래방":
+            return await quota()
+        return await finder.places_in_rect_original(query, category, rect, center)
+
+    finder.places_in_rect = places
+    s = service(finder)
+    r = asyncio.run(s.places(AREA, [LeisureKind.karaoke, LeisureKind.pc_room], 0, 20))
+    # 노래방에서 429 → 그 뒤 PC방 목록·사진은 부르지 않는다(동시에 나간 호출은 예외)
+    assert LeisureKind.karaoke in r.unavailable_kinds
+    before = len(finder.image_calls)
+    asyncio.run(s.places(BBox(129.20, 35.15, 129.22, 35.17), [LeisureKind.pc_room], 0, 20))
+    assert len(finder.image_calls) == before
+
+
+# ---------- 카카오 어댑터: 실패를 빈 결과로 바꾸지 않는다 ----------
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error"),
+    [
+        (400, {"errorType": "InvalidArgument"}, SourceUnavailable),
+        (429, {}, QuotaExceeded),
+        (401, {}, SourceAuthError),
+        (503, {}, SourceUnavailable),
+    ],
+)
+def test_places_in_rect_raises_instead_of_returning_empty(status, body, error):
+    geo, _ = adapter(lambda r: httpx.Response(status, json=body))
+    with pytest.raises(error):
+        asyncio.run(geo.places_in_rect("노래방", "노래방", (129.15, 35.15, 129.17, 35.17), CENTER))
+
+
+def test_non_json_response_is_source_unavailable():
+    geo, _ = adapter(lambda r: httpx.Response(200, text="<html>점검 중</html>"))
+    with pytest.raises(SourceUnavailable):
+        asyncio.run(geo.place_image("q"))
+
+
+def test_a_kakao_4xx_on_photos_is_not_remembered_as_no_photo():
+    calls = []
+
+    def handler(r):
+        calls.append(r)
+        return httpx.Response(400 if len(calls) == 1 else 200, json={"documents": []})
+
+    geo, _ = adapter(handler)
+    s = LeisureService(None, lambda: FIXED_NOW, monotonic=lambda: 0.0, finder=geo)
+    asyncio.run(s._images_for([p("1", 35.16)]))
+    asyncio.run(s._images_for([p("1", 35.16)]))
+    assert len(calls) == 2  # 첫 번째 4xx는 "사진 없음"으로 7일 캐시되지 않았다
+
+
+def test_address_search_still_treats_4xx_as_no_result():
+    geo, _ = adapter(lambda r: httpx.Response(400, json={}))
+    assert asyncio.run(geo.search_addresses("해운대", 5)) == []
 
 
 # ---------- API ----------
@@ -257,6 +362,9 @@ def test_api_returns_places_in_spec_shape():
     ("params", "field"),
     [
         ({"bbox": "129.0,35.0,129.5,35.1"}, "bbox"),  # 너무 넓다
+        ({"bbox": "129.0,35.0,129.2000001,35.1"}, "bbox"),  # 0.2도를 조금 넘는다
+        ({"bbox": "129.1,35.1,129.1,35.2"}, "bbox"),  # 넓이 0
+        ({"bbox": "126.9,37.5,127.0,37.6"}, "bbox"),  # 서울(부산 밖)
         ({"bbox": BBOX, "kind": "casino"}, "kind"),
         ({"bbox": "nope"}, "bbox"),
     ],
@@ -289,3 +397,47 @@ def test_category_label_skips_the_chain_name(category_name, name, keyword, label
     from app.schemas.leisure import _category_label
 
     assert _category_label(category_name, name, keyword) == label
+
+
+def test_api_accepts_exactly_point_two_degrees_and_clips_to_busan():
+    seen = []
+
+    class Spy(FakeFinder):
+        async def places_in_rect(self, query, category, rect, center):
+            seen.append(rect)
+            return await super().places_in_rect(query, category, rect, center)
+
+    with client(Spy()) as c:
+        # 동쪽 끝이 부산 범위(129.35)를 넘는다 → 잘라서 찾는다
+        r = c.get(f"{API}/leisure/places", params={"bbox": "129.2,35.1,129.4,35.3", "kind": "bowling"})
+    assert r.status_code == 200
+    assert seen == [(129.2, 35.1, 129.35, 35.3)]
+
+
+def test_api_has_its_own_per_device_limit():
+    from app.core.config import Settings
+    from app.core.rate_limit import MemoryRateLimiter
+
+    settings = Settings(rate_limit_enabled=True, rate_limit_device_per_minute=1000, rate_limit_ip_per_minute=1000)
+    app = create_app(settings=settings, clock=lambda: FIXED_NOW, leisure_finder=FakeFinder())
+    app.state.container.leisure_limiter = MemoryRateLimiter(now=lambda: 1_000_020.0)  # 분 경계에 걸리지 않게
+    headers = {"X-Device-Id": str(uuid4())}
+    with TestClient(app, headers=headers) as c:
+        codes = [c.get(f"{API}/leisure/places", params={"bbox": BBOX}).status_code for _ in range(31)]
+        other = c.get(f"{API}/leisure/places", params={"bbox": BBOX}, headers={"X-Device-Id": str(uuid4())})
+    assert codes[:30] == [200] * 30
+    assert codes[30] == 429
+    assert other.status_code == 200
+
+
+def test_api_drops_links_that_are_not_http():
+    bad = Place("1", "가게", "x > y > 노래방", "부산 해운대구 우동 1", None, 35.16, 129.16, "javascript:alert(1)", None)
+
+    class BadImage(FakeFinder):
+        async def place_image(self, query):
+            return PlaceImage("https://img/1.jpg", "https://thumb/1.jpg", "javascript:alert(1)")
+
+    with client(BadImage({"노래방": PlaceList([bad], capped=False)})) as c:
+        item = c.get(f"{API}/leisure/places", params={"bbox": BBOX, "kind": "karaoke"}).json()["data"]["items"][0]
+    assert item["place_url"] is None
+    assert item["image"]["source_url"] is None

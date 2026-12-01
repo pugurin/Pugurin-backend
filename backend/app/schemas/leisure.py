@@ -18,7 +18,8 @@ class LeisureOut(BaseModel):
     radius_m: int
     # 업종별 개수. 그 업종을 카카오에서 못 받았으면 null
     counts: dict[LeisureKind, int | None]
-    # 카카오가 45개까지만 줘서 실제로는 더 있을 수 있는 업종(개수는 "45곳 이상"으로 보여 준다)
+    # 거르기 전 카카오 검색 결과가 45개를 넘어 실제로는 더 있을 수 있는 업종.
+    # 거른 뒤 개수는 45보다 작을 수 있으니 "그 개수 이상"(예: "30곳 이상")으로 보여 준다
     capped: list[LeisureKind]
     unavailable_reason: UnavailableReason | None  # 전부 못 받았을 때만 source_unavailable
 
@@ -75,13 +76,18 @@ class LeisurePlaceOut(BaseModel):
             phone=p.phone,
             lat=p.lat,
             lng=p.lng,
-            place_url=p.place_url,
+            place_url=_web_url(p.place_url),
             image=LeisureImageOut(
-                url=item.image.url, thumbnail_url=item.image.thumbnail_url, source_url=item.image.source_url
+                url=item.image.url, thumbnail_url=item.image.thumbnail_url, source_url=_web_url(item.image.source_url)
             )
             if item.image
             else None,
         )
+
+
+def _web_url(url: str | None) -> str | None:
+    """앱이 그대로 여는 링크라 http(s)만 내려 준다(javascript: 같은 것은 null)."""
+    return url if url and url.lower().startswith(("https://", "http://")) else None
 
 
 def _category_label(category_name: str, name: str, keyword: str) -> str:

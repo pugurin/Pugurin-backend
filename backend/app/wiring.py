@@ -13,6 +13,7 @@ from app.adapters.unconfigured import UnconfiguredParcelSource
 from app.auth.tokens import MIN_SECRET_BYTES, JwtSigner
 from app.core.config import Settings
 from app.core.dates import Clock, latest_etl_time
+from app.core.rate_limit import MemoryRateLimiter, RateLimiter
 from app.db.engine import make_engine
 from app.ingestion.rawcache import RawCache
 from app.ingestion.real import load_real_data
@@ -87,6 +88,8 @@ class Container:
     redis: Redis | None = None
     transit_source: TransitSource | None = None
     market_repo: MarketRepository | None = None
+    # /leisure/places 전용 기기별 한도(카카오 호출 보호)
+    leisure_limiter: RateLimiter = field(default_factory=MemoryRateLimiter)
 
     async def has_market_data(self) -> bool:
         """실거래 데이터가 있는지. DB면 새 적재가 있는지 확인한 뒤 답한다."""

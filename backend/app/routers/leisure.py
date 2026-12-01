@@ -3,9 +3,11 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query
 
-from app.core.errors import validation_error
+from app.core.errors import AppError, ErrorCode, validation_error
 from app.core.geo import BBox
-from app.routers.deps import ContainerDep, require_market_data
+from app.core.rate_limit import MESSAGE as RATE_LIMITED_MESSAGE
+from app.core.rate_limit import WINDOW_SECONDS
+from app.routers.deps import ContainerDep, DeviceIdDep, require_market_data
 from app.schemas.leisure import LeisurePlacesResponse, LeisureResponse
 from app.services.leisure_service import LeisureKind
 
@@ -34,6 +36,7 @@ async def get_complex_leisure(complex_id: UUID, container: ContainerDep) -> Leis
 )
 async def list_leisure_places(
     container: ContainerDep,
+    device_id: DeviceIdDep,
     bbox: Annotated[str, Query(description="min_lng,min_lat,max_lng,max_lat (가로·세로 0.2도 이하)")],
     kind: Annotated[
         str | None,
@@ -42,10 +45,18 @@ async def list_leisure_places(
     offset: Annotated[int, Query(ge=0, le=500)] = 0,
     limit: Annotated[int, Query(ge=1, le=30)] = 20,
 ) -> LeisurePlacesResponse:
-    """화면 가운데에서 가까운 순. 카카오 장애·키 없음은 200에 `unavailable_reason`·`unavailable_kinds`로 알린다."""
-    area = BBox.parse(bbox)
-    if area.max_lng - area.min_lng > MAX_SPAN_DEG or area.max_lat - area.min_lat > MAX_SPAN_DEG:
-        raise validation_error("bbox", "지도를 더 확대해 주세요(가로·세로 0.2도 이하)")
+    """화면 가운데에서 가까운 순. 카카오 장애·키 없음은 200에 `unavailable_reason`·`unavailable_kinds`로 알린다.
+
+    카카오 한도를 지키려고 기기당 분당 `rate_limit_leisure_places_per_minute`번까지만 받는다(넘으면 429).
+    """
+    area = _busan_area(BBox.parse(bbox), container.settings.busan_bbox)
+    settings = container.settings
+    if settings.rate_limit_enabled:
+        decision = await container.leisure_limiter.hit(
+            f"leisure:{device_id}", settings.rate_limit_leisure_places_per_minute, WINDOW_SECONDS
+        )
+        if not decision.allowed:
+            raise AppError(ErrorCode.RATE_LIMITED, RATE_LIMITED_MESSAGE)
     kinds: list[LeisureKind] = []
     for raw in (kind or "").split(","):
         if not raw.strip():
@@ -57,3 +68,19 @@ async def list_leisure_places(
             raise validation_error("kind", f"kind는 {allowed} 중에서 고르세요") from None
     result = await container.leisure_service.places(area, kinds, offset, limit)
     return LeisurePlacesResponse.from_result(result, offset)
+
+
+def _busan_area(area: BBox, busan: tuple[float, float, float, float]) -> BBox:
+    """요청 범위를 부산 범위로 자른다. 넓이가 0이거나, 부산과 겹치지 않거나, 0.2도를 넘으면 400."""
+    if area.max_lng <= area.min_lng or area.max_lat <= area.min_lat:
+        raise validation_error("bbox", "bbox 넓이가 0입니다")
+    span = MAX_SPAN_DEG + 1e-9  # 129.4 - 129.2 같은 부동소수 오차는 0.2로 본다
+    if area.max_lng - area.min_lng > span or area.max_lat - area.min_lat > span:
+        raise validation_error("bbox", "지도를 더 확대해 주세요(가로·세로 0.2도 이하)")
+    min_lng, min_lat, max_lng, max_lat = busan
+    clipped = BBox(
+        max(area.min_lng, min_lng), max(area.min_lat, min_lat), min(area.max_lng, max_lng), min(area.max_lat, max_lat)
+    )
+    if clipped.max_lng <= clipped.min_lng or clipped.max_lat <= clipped.min_lat:
+        raise validation_error("bbox", "부산 지역만 볼 수 있어요")
+    return clipped

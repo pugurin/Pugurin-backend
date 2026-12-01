@@ -155,7 +155,7 @@ def test_service_counts_every_kind_and_caches_for_a_day():
 
 
 def test_a_failed_kind_is_null_and_the_result_is_not_cached():
-    fake = FakeCounter(fail={"볼링장"}, error=QuotaExceeded("한도"))
+    fake = FakeCounter(fail={"볼링장"})
     svc = LeisureService(fake, lambda: FIXED_NOW, monotonic=Ticker())
     result = run(svc)
     assert result.counts[LeisureKind.bowling] is None
@@ -163,6 +163,38 @@ def test_a_failed_kind_is_null_and_the_result_is_not_cached():
     assert result.unavailable_reason is None
     run(svc)
     assert len(fake.calls) == 2 * len(KEYWORDS)
+
+
+def test_after_kakao_quota_error_it_stops_calling_for_five_minutes():
+    # 같은 키를 지오코딩도 쓰므로 429를 받으면 놀거리는 잠시 카카오를 부르지 않는다
+    fake, tick = FakeCounter(fail={"볼링장"}, error=QuotaExceeded("한도")), Ticker()
+    svc = LeisureService(fake, lambda: FIXED_NOW, monotonic=tick)
+    run(svc)
+    first = len(fake.calls)
+    tick.now = 60
+    assert run(svc).unavailable_reason == UnavailableReason.source_unavailable
+    assert len(fake.calls) == first
+    tick.now = 5 * 60 + 1
+    run(svc)
+    assert len(fake.calls) > first
+
+
+def test_a_slow_kakao_counts_as_a_failure():
+    class Slow(FakeCounter):
+        async def count_places(self, *a):
+            if a[0] == "볼링장":
+                await asyncio.sleep(1)
+            return await super().count_places(*a)
+
+    import app.services.leisure_service as mod
+
+    old, mod.PLACES_DEADLINE_SECONDS = mod.PLACES_DEADLINE_SECONDS, 0.05
+    try:
+        result = run(LeisureService(Slow(), lambda: FIXED_NOW, monotonic=Ticker()))
+    finally:
+        mod.PLACES_DEADLINE_SECONDS = old
+    assert result.counts[LeisureKind.bowling] is None
+    assert result.counts[LeisureKind.pc_room] == len("PC방")
 
 
 @pytest.mark.parametrize("source", [None, FakeCounter(fail={"*"})])

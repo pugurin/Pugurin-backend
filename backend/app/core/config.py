@@ -103,6 +103,8 @@ class Settings(BaseSettings):
     rate_limit_enabled: bool = True
     rate_limit_device_per_minute: int = 300
     rate_limit_ip_per_minute: int = 3000
+    # 지도 놀거리 목록(/leisure/places)은 카카오를 부르므로 기기당 분당 한도를 따로 둔다
+    rate_limit_leisure_places_per_minute: int = 30
     parcel_cache_ttl_days: int = 30
     parcel_negative_cache_ttl_days: int = 1
 

@@ -20,7 +20,8 @@ from app.repositories.postgres.emails import (
 )
 from app.services.email_render import verify_email
 
-DAILY_CAP = 400  # 지난 24시간 발송 총량(리포트는 이 중 350까지, 코드는 전부)
+DAILY_CAP = 400  # 지난 24시간 발송 총량
+CODE_QUOTA = 50  # 그중 인증 코드 몫. 나머지 350통은 리포트 몫(report_email.send_report_emails의 report_quota)
 ADDRESS_MAX = 254
 # 헤더 주입·다중 수신자가 될 수 있는 문자(, ; < > " ( ) [ ] \)와 공백·제어 문자는 주소에 허용하지 않는다
 _BAD = r"@\s,;<>\"()\[\]\\\x00-\x1f\x7f"
@@ -73,23 +74,21 @@ class EmailService:
         if len(address) > ADDRESS_MAX or not ADDRESS_PATTERN.match(address):
             raise validation_error("email", "이메일 주소를 확인해 주세요")
         now = self._clock()
-        if await repo.sends_last_24h(now) >= DAILY_CAP:
+        codes = await repo.sends_last_24h_of_kind("verify", now)
+        if codes >= CODE_QUOTA or await repo.sends_last_24h(now) >= DAILY_CAP:
             raise source_unavailable(BUSY)
         code = f"{secrets.randbelow(10**6):06d}"
-        message = verify_email(address, code)
-
-        async def deliver() -> None:
-            try:
-                await sender.send(message)
-            except EmailSendError as e:
-                raise source_unavailable("메일을 보내지 못했어요. 잠시 후 다시 시도해 주세요") from e
-
-        result = await repo.start_verification(user_id, address, code_hash(user_id, code), now, deliver)
+        hashed = code_hash(user_id, code)
+        result = await repo.start_verification(user_id, address, hashed, now)
         if result is StartResult.TOO_SOON:
             raise AppError(ErrorCode.RATE_LIMITED, "코드는 60초 뒤에 다시 받을 수 있어요")
         if result is StartResult.DAILY_LIMIT:
             raise AppError(ErrorCode.RATE_LIMITED, f"인증 코드는 하루 {MAX_CODES_PER_DAY}번까지 받을 수 있어요")
-        await repo.record_send("verify", now)
+        try:
+            await sender.send(verify_email(address, code))
+        except EmailSendError as e:
+            await repo.drop_pending(user_id, hashed)  # 받지 못한 코드는 남기지 않는다
+            raise source_unavailable("메일을 보내지 못했어요. 잠시 후 다시 시도해 주세요") from e
 
     async def verify(self, user_id: UUID, code: str, *, weekly_report: bool) -> EmailStatus:
         repo, _ = self._ready()

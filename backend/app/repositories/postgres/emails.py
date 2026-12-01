@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -85,6 +84,7 @@ _LOCK_PENDING = text(
 )
 _BUMP = text("UPDATE email_verifications SET attempts = attempts + 1 WHERE user_id = :user")
 _DELETE_PENDING = text("DELETE FROM email_verifications WHERE user_id = :user")
+_DROP_PENDING_CODE = text("DELETE FROM email_verifications WHERE user_id = :user AND code_hash = :hash")
 _SAVE_ADDRESS = text(
     """
     UPDATE users SET report_email = :email, report_email_verified_at = :now
@@ -137,18 +137,12 @@ class PostgresEmailRepository:
             row = (await conn.execute(_PENDING, {"user": user_id})).first()
         return Pending(row.email, row.expires_at, row.attempts) if row else None
 
-    async def start_verification(
-        self,
-        user_id: UUID,
-        email: str,
-        code_hash: str,
-        now: datetime,
-        deliver: Callable[[], Awaitable[None]] | None = None,
-    ) -> StartResult:
-        """회원별 횟수를 세고 대기 행을 새 코드로 바꾼다. 60초·하루 5번을 넘으면 아무것도 바꾸지 않는다.
+    async def start_verification(self, user_id: UUID, email: str, code_hash: str, now: datetime) -> StartResult:
+        """회원별 횟수를 세고, 대기 행을 새 코드로 바꾸고, 발송 기록을 남긴 뒤 바로 커밋한다.
 
-        `deliver`는 행을 바꾼 같은 트랜잭션 안에서 부른다. 메일을 못 보내 예외가 나면 행도 되돌아가서
-        받지도 못한 코드가 남지 않고, 횟수도 쓰이지 않는다(둘 다 같은 트랜잭션).
+        60초·하루 5번을 넘으면 아무것도 바꾸지 않는다. 메일은 커밋한 뒤 잠금 없이 보낸다.
+        메일 서버를 기다리는 동안 users 행을 잠가 두면 탈퇴·설정 변경·리포트 배치가 같이 막히기 때문이다.
+        보내다 실패해도 횟수와 발송 기록은 그대로 둔다(실패를 되풀이해 Gmail 로그인을 끝없이 시도하지 못하게).
         """
         async with self._engine.begin() as conn:
             params = {
@@ -167,9 +161,13 @@ class PostgresEmailRepository:
                     return StartResult.DAILY_LIMIT
                 return StartResult.TOO_SOON if last > now - RESEND_WAIT else StartResult.DAILY_LIMIT
             await conn.execute(_UPSERT, params)
-            if deliver is not None:
-                await deliver()
+            await conn.execute(_RECORD, {"kind": "verify", "now": now})
         return StartResult.STARTED
+
+    async def drop_pending(self, user_id: UUID, code_hash: str) -> None:
+        """보내지 못한 코드의 대기 행을 지운다. 그 사이 새 코드로 바뀌었으면 건드리지 않는다."""
+        async with self._engine.begin() as conn:
+            await conn.execute(_DROP_PENDING_CODE, {"user": user_id, "hash": code_hash})
 
     async def attempt(self, user_id: UUID, code_hash: str, now: datetime) -> AttemptResult:
         async with self._engine.begin() as conn:

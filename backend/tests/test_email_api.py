@@ -215,13 +215,58 @@ def test_resend_waits_60_seconds_and_5_per_day(env):
     assert env.request().status_code == 204
 
 
-def test_failed_send_is_503_and_leaves_no_row(env):
+def test_failed_send_is_503_and_leaves_no_row_but_counts(env):
+    env.rows("DELETE FROM email_sends")
     env.sender.fail_on.add("a@b.com")
     r = env.request()
     assert r.status_code == 503
-    assert env.settings()["pending_email"] is None
+    assert env.settings()["pending_email"] is None  # 받지 못한 코드는 남기지 않는다
+    # 실패해도 60초 대기와 하루 횟수를 쓴다(실패 요청을 되풀이해 Gmail 로그인을 끝없이 시도하지 못하게)
+    assert env.request().status_code == 429
+    assert env.rows("SELECT count(*) FROM email_sends WHERE kind = 'verify'")[0][0] == 1
+    for _ in range(4):
+        env.clock.advance(seconds=60)
+        assert env.request().status_code == 503
+    env.clock.advance(seconds=60)
+    assert env.request().status_code == 429  # 실패 5번으로 하루 횟수를 다 썼다
     env.sender.fail_on.clear()
-    assert env.request().status_code == 204  # 실패는 60초 대기도, 횟수도 쓰지 않았다
+    env.rows("DELETE FROM email_sends")
+
+
+def test_user_row_is_not_locked_while_mail_is_sent(env):
+    """메일 서버를 기다리는 동안 users 행을 잠그고 있으면 탈퇴·설정 변경·리포트 배치가 같이 막힌다."""
+    seen: list[str] = []
+    send = env.sender.send
+
+    async def send_and_probe(message):
+        engine = make_engine(env.url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("SET LOCAL lock_timeout = '500ms'"))
+                await conn.execute(text("SELECT 1 FROM users FOR UPDATE"))
+                seen.append("free")
+        finally:
+            await engine.dispose()
+        await send(message)
+
+    env.sender.send = send_and_probe
+    assert env.request().status_code == 204
+    assert seen == ["free"]
+
+
+def test_codes_have_their_own_daily_quota(env):
+    """코드 메일은 24시간에 50통까지만 쓴다. 나머지 350통은 리포트 몫으로 남는다."""
+    env.rows("DELETE FROM email_sends")
+    env.rows(
+        "INSERT INTO email_sends (kind, sent_at) SELECT 'verify', :t FROM generate_series(1, 50)",
+        t=env.clock.now - timedelta(hours=1),
+    )
+    r = env.request()
+    assert (r.status_code, r.json()["error"]["code"]) == (503, "SOURCE_UNAVAILABLE")
+    assert env.sender.sent == []
+    env.rows("DELETE FROM email_sends WHERE ctid IN (SELECT ctid FROM email_sends LIMIT 1)")
+    assert env.request().status_code == 204  # 50통째까지는 된다
+    env.rows("DELETE FROM email_sends")
 
 
 def test_daily_cap_blocks_codes_with_503(env):

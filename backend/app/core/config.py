@@ -66,6 +66,14 @@ class Settings(BaseSettings):
     # 비우면 /transit/routes가 200 + unavailable_reason=source_unavailable
     odsay_api_key: str = Field("", validation_alias=AliasChoices("ODSAY_API_KEY", "PUGURIN_ODSAY_API_KEY"))
 
+    # 매물 추천 채팅(/agent/chat): Google AI Studio Gemini 키. 비우면 503 SOURCE_UNAVAILABLE
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"  # 함수 호출을 지원하는 안정(stable) 모델
+    agent_per_minute: int = 5  # 기기당 채팅 한도
+    agent_per_day: int = 30  # 기기당 하루(KST 자정 기준) 채팅 한도
+    agent_timeout_seconds: float = 25.0
+    agent_max_tool_rounds: int = 6
+
     # 로그인(docs/AUTH.md). 키는 사용자가 .env에 직접 넣는다. 제공자 키가 없으면 그 제공자는 503
     jwt_secret: str = ""  # access token 서명 키(HS256). 32바이트 이상이 아니면 인증 API 전체가 503
     kakao_client_secret: str = ""  # 카카오 로그인 client_id는 kakao_rest_key. 시크릿은 콘솔에서 켰을 때만

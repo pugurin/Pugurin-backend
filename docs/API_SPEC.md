@@ -961,6 +961,70 @@
 - `name`: 원천 이름. 비었거나 안내 문구("별도문의")면 `null`. `notice`: 이름 칸에 고시 번호만 있을 때(예: "부산광역시 고시 제2016-415호")
 - 경계 파일을 한 번도 안 실었으면 `503 DATA_NOT_READY`. 실었는데 걸러서 0건이면 `200`과 빈 배열(`meta.data_as_of`는 적재 시각). `bbox`가 없거나 잘못되면 `400`
 
+### 6.5 매물 추천 채팅 (AI Agent) [추가]
+
+사용자가 "해운대에 5억 이하 30평대 아파트 사고 싶어"처럼 말하면 최근 실거래가 있는 **단지**와 진행 중인 **경매·공매 물건**을 골라 추천한다. 백엔드가 서버 키로 Gemini(`PUGURIN_GEMINI_MODEL`, 기본 `gemini-3.5-flash-lite`)를 부르고, 함수 호출로 기존 조회를 도구로 쓴다. 로그인 없이 `X-Device-Id`만 보낸다.
+
+| Method | Path | 인증 | 설명 |
+|---|---|---|---|
+| POST | `/agent/chat` | - | 메시지 하나에 답과 추천 카드(0~6개) |
+
+```json
+{ "conversation_id": null, "message": "해운대에 5억 이하 30평대 아파트" }
+```
+- `conversation_id`: 이어지는 대화면 앞 응답의 값. 첫 메시지는 `null` 또는 생략. 30분이 지났거나 다른 기기의 대화면 새 대화로 시작한다(새 `conversation_id`)
+- `message`: 앞뒤 공백을 뺀 1~500자. 아니면 `400 VALIDATION_ERROR`
+
+```json
+{
+  "data": {
+    "conversation_id": "7d0c5e0a-…",
+    "reply": "해운대구에서 최근 1년 매매가 5억 이하인 30평대 아파트 3곳을 찾았어요.",
+    "recommendations": [
+      {
+        "kind": "complex", "complex_id": "uuid", "name": "OO아파트", "lat": 35.163, "lng": 129.164,
+        "reason": "최근 매매 4.7억 (34평형, 2026-10)",
+        "latest": { "deal_type": "sale", "price": 470000000, "deposit": null, "monthly_rent": null,
+                    "exclusive_area_pyeong": 25.7, "supply_area_pyeong": 34.0, "floor": 12, "contract_date": "2026-10-14" }
+      },
+      {
+        "kind": "auction", "auction_id": "문자열 ID", "title": "OO아파트 101동 1203호", "address": "부산 해운대구 …",
+        "lat": 35.17, "lng": 129.17, "reason": "최저가 3.1억, 감정가의 64%",
+        "property_group": "apartment", "min_price": 310000000, "appraisal_price": 484000000,
+        "min_price_ratio": 64, "sale_date": "2026-12-18"
+      }
+    ],
+    "needs_more_info": false,
+    "applied_conditions": {
+      "region": "해운대구", "property_type": "apartment", "deal_type": "sale",
+      "price_min": null, "price_max": 500000000, "deposit_min": null, "deposit_max": null,
+      "monthly_rent_min": null, "monthly_rent_max": null,
+      "exclusive_area_pyeong_min": 23.0, "exclusive_area_pyeong_max": 31.0
+    }
+  },
+  "meta": { "data_as_of": "2026-12-01T04:00:00+09:00", "reporting_lag_notice": true }
+}
+```
+- 금액은 원 단위 정수. 단지 카드 `latest`는 `/map/markers` 단지 마커의 `latest`와 같다. 경매 카드 칸은 `AuctionOut`과 같은 이름·의미(`lat`·`lng`·`title`은 `null`일 수 있다). 카드를 누르면 단지 시트(`complex_id`)나 경매 상세(`/auctions/{auction_id}`)를 연다
+- 카드 내용은 백엔드 원본 데이터다. 모델에게서는 ID와 `reason` 한 줄만 받고, **이번 대화에서 도구가 실제로 돌려준 ID만** 넣는다(나머지는 버린다)
+- `needs_more_info`: 지역이나 예산이 없어 되물었으면 `true`이고 `recommendations`는 빈 배열, `applied_conditions`는 `null`
+- `applied_conditions`: 실제 검색에 쓴 조건(단지 검색이 있으면 그 조건, 경매만 찾았으면 경매 조건으로 `deal_type: null`, `property_type`은 경매 용도이거나 전부면 `null`). 검색을 안 했으면 `null`. 면적은 **전용 평**이다. 사용자가 말한 "30평대"(보통 공급 평형)는 모델이 전용(약 ×0.77)으로 바꿔 넣는다
+- 토지는 아직 추천하지 않는다("토지 추천은 아직 준비 중이에요" 안내). 부산 밖 지역은 "데이터 없음"으로 답한다. 가격 전망·투자 권유는 하지 않는다
+- 한 요청에서 도구 호출 반복은 최대 6회, 넘으면 그때까지 찾은 결과로 답한다. 전체 25초 안에 못 끝나면 `503`
+- 한도: 기기당 **분당 5회, 하루 30회**(KST 자정 기준, 설정 `PUGURIN_AGENT_PER_MINUTE`·`PUGURIN_AGENT_PER_DAY`). 넘으면 `429 RATE_LIMITED`와 `Retry-After`. 공통 분당 한도와 별개다
+- 대화 기록은 Redis에 마지막 메시지 기준 30분 보관(대화당 사용자 메시지 최근 20개까지 모델에 넘긴다). 메시지 원문은 로그에 남기지 않고 토큰 사용량만 남긴다
+
+| 상황 | 응답 |
+|---|---|
+| `message`가 비었거나 500자 초과 | `400 VALIDATION_ERROR` |
+| 채팅 한도 초과 | `429 RATE_LIMITED` (`Retry-After`) |
+| Gemini 키 없음, Gemini 장애·한도·시간 초과 | `503 SOURCE_UNAVAILABLE` |
+| 실거래 데이터가 아직 없음 | `503 DATA_NOT_READY` |
+
+> 운영: 무료 등급은 요청 한도가 낮고 입력이 Google 모델 개선에 쓰일 수 있다. 실서비스 전에 유료 등급 전환을 팀이 정한다.
+
+---
+
 ## 7. 용어 해설 (Glossary) [1차]
 
 | Method | Path | 설명 |

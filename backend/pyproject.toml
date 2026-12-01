@@ -14,6 +14,7 @@ dependencies = [
     "alembic>=1.14",
     "redis>=5.2",
     "pyjwt[crypto]>=2.10",
+    "google-genai>=3.6.1",
 ]
 
 [dependency-groups]
@@ -42,6 +43,9 @@ known-third-party = ["alembic"]
 
 [tool.ruff.lint.per-file-ignores]
 "app/content/*" = ["E501"]
+# AI 도우미 시스템 프롬프트·도구 설명은 문장을 끊지 않는다
+"app/services/agent_service.py" = ["E501"]
+"app/services/agent_tools.py" = ["E501"]
 "tests/*" = ["E501"]
 # ERD.md의 DDL을 그대로 옮긴 마이그레이션이라 주석 줄 길이를 맞추지 않는다
 "alembic/versions/*" = ["E501"]

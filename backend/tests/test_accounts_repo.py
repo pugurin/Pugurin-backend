@@ -274,3 +274,65 @@ async def test_two_refreshes_with_the_same_token_at_the_same_time_on_postgres(ac
         assert await repo.active_refresh_hashes(user.id) == {winner}
     finally:
         await engine.dispose()
+
+
+async def _pg_repo_with_email(accounts_db):
+    """주소 인증을 마친 회원 한 명과 인증 대기 행이 있는 Postgres 저장소."""
+    engine = make_engine(accounts_db)
+    async with engine.begin() as conn:
+        await conn.execute(text("TRUNCATE users, user_identities, refresh_tokens, signup_tokens CASCADE"))
+    repo = InspectablePostgres(engine)
+    user = await repo.create(KAKAO, "부산사람", marketing=False, now=NOW)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text("UPDATE users SET report_email = 'a@b.kr', report_email_verified_at = :now WHERE id = :u"),
+            {"now": NOW, "u": user.id},
+        )
+        await conn.execute(
+            text(
+                """
+                INSERT INTO email_verifications (user_id, email, code_hash, expires_at, sent_at)
+                VALUES (:u, 'new@b.kr', 'h', :exp, :now)
+                """
+            ),
+            {"u": user.id, "exp": NOW + timedelta(minutes=10), "now": NOW},
+        )
+    return engine, repo, user
+
+
+async def _email_state(repo, user_id) -> tuple[dict, int]:
+    [row] = await repo._rows("SELECT report_email, report_email_verified_at FROM users WHERE id = :u", u=user_id)
+    [cnt] = await repo._rows("SELECT count(*) AS n FROM email_verifications WHERE user_id = :u", u=user_id)
+    return dict(row), cnt["n"]
+
+
+async def test_withdraw_forgets_report_email(accounts_db):
+    engine, repo, user = await _pg_repo_with_email(accounts_db)
+    try:
+        await repo.withdraw(user.id, now=NOW + timedelta(days=1))
+        assert await _email_state(repo, user.id) == ({"report_email": None, "report_email_verified_at": None}, 0)
+    finally:
+        await engine.dispose()
+
+
+async def test_turning_weekly_report_off_forgets_email(accounts_db):
+    engine, repo, user = await _pg_repo_with_email(accounts_db)
+    try:
+        await repo.update(user.id, nickname=None, settings={"weekly_report": False})
+        assert await _email_state(repo, user.id) == ({"report_email": None, "report_email_verified_at": None}, 0)
+        # 다시 켜도 주소는 돌아오지 않는다
+        await repo.update(user.id, nickname=None, settings={"weekly_report": True})
+        assert (await _email_state(repo, user.id))[0]["report_email"] is None
+    finally:
+        await engine.dispose()
+
+
+async def test_other_setting_changes_keep_email(accounts_db):
+    engine, repo, user = await _pg_repo_with_email(accounts_db)
+    try:
+        await repo.update(user.id, nickname=None, settings={"loading_tips": False})
+        await repo.update(user.id, nickname=None, settings={"weekly_report": True})
+        state, pending = await _email_state(repo, user.id)
+        assert (state, pending) == ({"report_email": "a@b.kr", "report_email_verified_at": NOW}, 1)
+    finally:
+        await engine.dispose()

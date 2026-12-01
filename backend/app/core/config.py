@@ -89,6 +89,15 @@ class Settings(BaseSettings):
             return [v.strip() for v in value.split(",") if v.strip()]
         return value
 
+    # 이메일 리포트(docs/EMAIL_REPORT.md). 운영 Gmail 계정의 SMTP 아이디·앱 비밀번호. 둘 다 있어야 켜진다
+    smtp_user: str = ""
+    smtp_password: str = ""
+    public_web_url: str = "https://pugurin.vercel.app"  # 메일 링크(리포트·수신 거부)의 기준 주소
+
+    @property
+    def email_enabled(self) -> bool:
+        return bool(self.smtp_user and self.smtp_password)
+
     # 실데이터 위치: PUGURIN_DATABASE_URL이 있으면 DB, 없으면 data_dir(.cache).
     # 둘 다 없으면 가짜로 채우지 않고 "데이터 없음"으로 응답한다
     data_dir: Path = Path(".cache")

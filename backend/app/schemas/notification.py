@@ -66,5 +66,24 @@ class ReportSettingsIn(ReportSettings):
     model_config = ConfigDict(extra="forbid")  # 다른 설정 키는 PATCH /users/me로만 바꾼다
 
 
+class EmailAddress(BaseModel):
+    address: str
+    verified: bool
+
+
+class ReportSettingsOut(ReportSettings):
+    email_available: bool  # 서버에 메일 발송 설정이 있는가
+    email: EmailAddress | None  # 인증을 마친 주소(리포트를 받는 곳)
+    pending_email: str | None  # 코드를 보냈지만 아직 인증 전인 주소
+
+
 class ReportSettingsResponse(BaseModel):
-    data: ReportSettings
+    data: ReportSettingsOut
+
+
+class EmailIn(BaseModel):
+    email: str = Field(max_length=1000)  # 형식·254자는 서비스가 검사한다
+
+
+class EmailVerifyIn(BaseModel):
+    code: str = Field(pattern=r"^\s*\d{6}\s*$")

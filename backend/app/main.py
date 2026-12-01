@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, Depends, FastAPI
 
+from app.adapters.email import EmailSender
 from app.adapters.oauth import OAuthProvider, SocialUnlinker
 from app.core import access_log, log_retention
 from app.core.config import Settings
@@ -26,6 +27,7 @@ from app.routers import (
     auctions,
     auth,
     complexes,
+    email_unsubscribe,
     facilities,
     glossary,
     health,
@@ -70,6 +72,7 @@ def create_app(
     station_search: StationSearch | None = None,
     school_search: SchoolSearch | None = None,
     transit_source: TransitSource | None = None,
+    email_sender: EmailSender | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     # 접속 기록(IP·요청 경로)은 최대 14일만 남긴다(개인정보처리방침)
@@ -88,6 +91,7 @@ def create_app(
         station_search=station_search,
         transit_source=transit_source,
         school_search=school_search,
+        email_sender=email_sender,
     )
 
     @asynccontextmanager
@@ -122,6 +126,7 @@ def create_app(
         )
 
     app.include_router(health.router, prefix=API_PREFIX)
+    app.include_router(email_unsubscribe.router, prefix=API_PREFIX)  # 메일 링크는 X-Device-Id를 못 보낸다
     app.include_router(internal.router)
     public = APIRouter(prefix=API_PREFIX, dependencies=[Depends(require_device_id)])
     # 고정 경로(/parcels/lookup)는 경로 변수(/parcels/{pnu})보다 먼저 등록되도록 각 라우터 안에서 선언 순서를 지켰다

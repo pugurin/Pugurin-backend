@@ -494,3 +494,34 @@ async def test_region_boxes_enclose_their_complexes():
     assert inside and all(
         dong.bbox[0] <= c.lng <= dong.bbox[2] and dong.bbox[1] <= c.lat <= dong.bbox[3] for c in inside
     )
+
+
+def test_narrow_region_box_keeps_its_complexes_even_away_from_the_center():
+    """단지가 동 중심에서 떨어져 한곳에 모여 있어도(범위가 좁아도) 범위 밖으로 빠지지 않는다(#81, 녹산동)."""
+    from uuid import uuid4
+
+    from app.repositories.memory.market import MIN_BOX_HALF, region_boxes
+    from app.repositories.types import Complex, PropertyType, RegionRef
+
+    center = (35.119, 128.882)  # 동 중심
+    spots = [(35.1124, 128.8868), (35.1129, 128.8873)]  # 중심에서 MIN_BOX_HALF보다 멀리, 서로 가깝게
+    regions = {
+        "26440": RegionRef("26440", "강서구", 35.2, 128.9),
+        "2644011100": RegionRef("2644011100", "녹산동", *center),
+    }
+    complexes = [
+        Complex(uuid4(), PropertyType.apartment, f"단지{i}", "", "2644011100", None, lat, lng, None, None, ())
+        for i, (lat, lng) in enumerate(spots)
+    ]
+    boxes = region_boxes(regions, complexes)
+    for code in ("2644011100", "26440"):
+        min_lng, min_lat, max_lng, max_lat = boxes[code]
+        assert all(min_lng <= lng <= max_lng and min_lat <= lat <= max_lat for lat, lng in spots), code
+    min_lng, min_lat, max_lng, max_lat = boxes["2644011100"]
+    assert max_lng - min_lng >= 2 * MIN_BOX_HALF and max_lat - min_lat >= 2 * MIN_BOX_HALF  # 최소 크기는 그대로
+
+    # 단지가 없는 동은 예전처럼 중심점 기준 최소 크기
+    empty = region_boxes({"2644011200": RegionRef("2644011200", "빈동", *center)}, [])["2644011200"]
+    assert empty == pytest.approx(
+        (center[1] - MIN_BOX_HALF, center[0] - MIN_BOX_HALF, center[1] + MIN_BOX_HALF, center[0] + MIN_BOX_HALF)
+    )

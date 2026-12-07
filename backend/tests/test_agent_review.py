@@ -20,6 +20,7 @@ from app.services.agent_store import (
     MemoryConversationStore,
     QuotaLimits,
 )
+from app.services.agent_tools import AgentTools
 from tests.conftest import FIXED_NOW
 from tests.fakes.app import create_app
 from tests.test_agent import REPO, FakeAuctions, ScriptedModel, auction, call, chat, run, tools
@@ -326,3 +327,82 @@ def test_device_limit_message_says_when_to_retry():
         day = chat(c, "2").json()["error"]["message"]
     assert "1분 뒤" in minute
     assert "내일" in day or "시간 뒤" in day
+
+
+# ── 지역 이름 해석(#81): 읍·면, 같은 이름, 줄인 구·군 이름, 별칭 ──
+
+
+class RegionsOnly:
+    """search_regions만 있는 가짜 저장소(실제 지역 검색 함수를 그대로 쓴다)."""
+
+    def __init__(self):
+        from app.repositories.memory.market import region_boxes
+        from app.repositories.types import RegionRef
+
+        names = {
+            "26350": "해운대구",
+            "2635010500": "우동",
+            "2635010800": "송정동",
+            "26440": "강서구",
+            "2644010900": "송정동",
+            "26230": "부산진구",
+            "2623010200": "부전동",
+            "26710": "기장군",
+            "2671025025": "기장읍 서부리",
+            "2671025621": "정관읍 방곡리",
+            "2671025625": "정관읍 달산리",
+            "2671025924": "일광읍 동백리",
+            "2671025930": "일광읍 원리",
+            "2671033024": "철마면 송정리",
+        }
+        self.regions = {
+            code: RegionRef(code, name, 35.2 + i * 0.01, 129.0 + i * 0.01)
+            for i, (code, name) in enumerate(names.items())
+        }
+        self.boxes = region_boxes(self.regions, [])
+
+    async def search_regions(self, query, limit):
+        from app.repositories.memory.market import search_region_hits
+
+        return search_region_hits(self.regions, self.boxes, query, limit)
+
+
+def area_of(name):
+    t = AgentTools(RegionsOnly(), FakeAuctions([]), Conversation(id="c", device_id="d"), FIXED_NOW.date())
+    return asyncio.run(t._area({"area": name}))
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "region"),
+    [
+        ("정관", "26710256", "기장군 정관읍"),  # 읍만 말하면 리 하나가 아니라 읍 전체
+        ("정관읍", "26710256", "기장군 정관읍"),
+        ("기장군 일광읍", "26710259", "기장군 일광읍"),
+        ("일광", "26710259", "기장군 일광읍"),
+        ("정관읍 달산리", "2671025625", "기장군 정관읍 달산리"),  # 리까지 말하면 그 리
+        ("기장 서부리", "2671025025", "기장군 기장읍 서부리"),  # '기장군'을 줄여 말해도
+        ("해운대 송정동", "2635010800", "해운대구 송정동"),
+        ("센텀", "2635010500", "해운대구 우동"),  # 별칭
+        ("서면", "2623010200", "부산진구 부전동"),
+        ("해운대", "26350", "해운대구"),
+    ],
+)
+def test_area_names_people_use(name, code, region):
+    got_code, area = area_of(name)
+    assert (got_code, area["name"]) == (code, region)
+
+
+def test_same_dong_name_in_two_districts_asks_which():
+    from app.services.agent_tools import ToolInputError
+
+    with pytest.raises(ToolInputError) as e:
+        area_of("송정")
+    assert "강서구 송정동" in str(e.value) and "해운대구 송정동" in str(e.value)
+
+
+def test_eup_area_box_covers_all_its_ri():
+    t = AgentTools(RegionsOnly(), FakeAuctions([]), Conversation(id="c", device_id="d"), FIXED_NOW.date())
+    _, area = asyncio.run(t._area({"area": "정관"}))
+    boxes = [t._repo.boxes[c] for c in ("2671025621", "2671025625")]
+    min_lng, min_lat, max_lng, max_lat = area["bbox"]
+    assert all(min_lng <= b[0] and min_lat <= b[1] and b[2] <= max_lng and b[3] <= max_lat for b in boxes)

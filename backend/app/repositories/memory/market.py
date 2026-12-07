@@ -48,8 +48,12 @@ def match_score(query: str, name: str) -> int:
     return 0
 
 
-def _padded(box: list[float], center: tuple[float, float]) -> tuple[float, float, float, float]:
-    """단지 위치의 범위에 여백을 주고, 너무 좁으면 중심점 기준으로 최소 크기를 보장한다."""
+def _padded(box: list[float]) -> tuple[float, float, float, float]:
+    """단지 위치의 범위에 여백을 주고, 너무 좁으면 그 범위의 가운데를 기준으로 최소 크기를 보장한다.
+
+    동 중심점 기준으로 다시 잡으면, 단지가 중심에서 떨어져 한곳에 모인 동(녹산동 등)은 단지가 범위 밖으로 빠진다(#81).
+    단지가 없는 동은 중심점 하나만 넘어오므로 중심점 기준이 된다.
+    """
     min_lng, min_lat, max_lng, max_lat = box
     min_lng, min_lat, max_lng, max_lat = (
         min_lng - BBOX_PADDING,
@@ -58,9 +62,11 @@ def _padded(box: list[float], center: tuple[float, float]) -> tuple[float, float
         max_lat + BBOX_PADDING,
     )
     if max_lng - min_lng < 2 * MIN_BOX_HALF:
-        min_lng, max_lng = center[1] - MIN_BOX_HALF, center[1] + MIN_BOX_HALF
+        mid = (min_lng + max_lng) / 2
+        min_lng, max_lng = mid - MIN_BOX_HALF, mid + MIN_BOX_HALF
     if max_lat - min_lat < 2 * MIN_BOX_HALF:
-        min_lat, max_lat = center[0] - MIN_BOX_HALF, center[0] + MIN_BOX_HALF
+        mid = (min_lat + max_lat) / 2
+        min_lat, max_lat = mid - MIN_BOX_HALF, mid + MIN_BOX_HALF
     return round(min_lng, 6), round(min_lat, 6), round(max_lng, 6), round(max_lat, 6)
 
 
@@ -80,7 +86,7 @@ def region_boxes(
     boxes: dict[str, tuple[float, float, float, float]] = {}
     for code, ref in regions.items():
         if len(code) == 10:
-            boxes[code] = _padded(spans.get(code, [ref.lng, ref.lat, ref.lng, ref.lat]), (ref.lat, ref.lng))
+            boxes[code] = _padded(spans.get(code, [ref.lng, ref.lat, ref.lng, ref.lat]))
     for code, ref in regions.items():
         if len(code) == 5:
             children = [b for c, b in boxes.items() if c.startswith(code)]
@@ -92,7 +98,7 @@ def region_boxes(
                     max(b[3] for b in children),
                 )
             else:
-                boxes[code] = _padded([ref.lng, ref.lat, ref.lng, ref.lat], (ref.lat, ref.lng))
+                boxes[code] = _padded([ref.lng, ref.lat, ref.lng, ref.lat])
     return boxes
 
 

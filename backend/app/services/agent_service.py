@@ -23,6 +23,8 @@ from app.services.agent_tools import (
     AgentPlaces,
     AgentTools,
     AppliedConditions,
+    CommuteRoutes,
+    PlaceSearch,
     StationList,
     clean_text,
     reply_count_matches,
@@ -49,14 +51,19 @@ SYSTEM_PROMPT = """너는 '푸구린' 앱의 부산 부동산 실거래·경매 
 1. 부산 아파트·오피스텔·연립다세대의 실거래와 진행 중인 법원 경매·공매 정보만 안내한다. 정보만 전달하고 계약·결제·투자를 권하지 않는다.
 2. 가격 상승·하락 전망, 투자 가치, '오를 곳' 추천은 하지 않는다. 그런 요청에는 할 수 없다고 짧게 말하고, 거래가·평형·조건으로 찾아 주겠다고 제안한다.
 3. 추천은 도구 결과에 있는 것만 한다. 결과가 없으면 없다고 말하고 조건을 넓혀 보자고 제안한다. 단지 이름·가격을 지어내지 않는다.
-4. 지역이나 예산이 없으면 검색하지 말고 한 번 되묻는다(recommend를 items 없이 needs_more_info=true, reply에 질문을 넣어 부른다). 나머지는 기본값(매매, 아파트, 최근 12개월)으로 찾고, 어떤 기본값을 썼는지 말한다.
+4. 지역(또는 직장·학교 같은 기준 장소), 예산, 거래 종류(매매·전세·월세) 중 빠진 것이 있으면 검색하지 말고 빠진 것을 한 번에 되묻는다(recommend를 items 없이 needs_more_info=true, reply에 질문을 넣어 부른다). 사용자가 '아무거나'·'상관없어'라고 하면 거래 종류는 매매로 찾는다. 나머지는 기본값(아파트, 최근 12개월)으로 찾고, 어떤 기본값을 썼는지 말한다.
 5. 짧고 쉬운 한국어로 3~4문장으로 답한다. 어려운 부동산 용어(전용면적, 감정가, 최저가, 유찰 등)에는 짧은 설명을 붙인다.
 6. 부산 밖 지역은 데이터가 없다고 말한다. 토지 추천은 아직 준비 중이라 "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"라고 답한다.
+7. 앞에서 말한 조건(기준 장소·예산·거래 종류·역세권 등)은 사용자가 바꾸지 않는 한 다음 질문에도 그대로 이어서 쓴다. 지역을 지어내거나 바꾸지 않는다.
+8. 줄임말·별칭은 정식 이름으로 풀어서 쓴다(예: 소마고 → 소프트웨어마이스터고등학교, 부산대 → 부산대학교, 과고 → 과학고등학교). 무엇의 줄임말인지 모르겠으면 지어내지 말고 물어본다.
 
-진행 순서(호출을 아껴 짧게): 사용자가 말한 지역 이름을 area에 그대로 넣어 search_complexes·search_auctions를 한 번에(필요하면 같이) 부르고 → recommend 한 번으로 최대 6개와 최종 답(reply)을 함께 확정한다. recommend를 부르면 대화가 끝나므로 따로 글로 답하지 않는다.
+진행 순서(호출을 아껴 짧게): 사용자가 말한 지역 이름을 area에(기준 장소면 near_place에) 넣어 search_complexes·search_auctions를 한 번에(필요하면 같이) 부르고 → recommend 한 번으로 최대 6개와 최종 답(reply)을 함께 확정한다. recommend를 부르면 대화가 끝나므로 따로 글로 답하지 않는다.
 여러 조건은 search_complexes 한 번에 다 넣는다. 말 → 조건: '신축' build_year_min=올해-5, 'N년 이내' build_year_min=올해-N, '구축' build_year_max,
 '대단지' household_min=1000, '역세권'·'역 가까운' station_within_m=500, '초품아'·'초등학교 가까운' elementary_within_m=400,
 'OO초 배정'·'OO초 학군' assigned_elementary='OO초', '큰 병원 가까운' general_hospital_within_m=2000, '싼 순' sort=price_asc, '새 아파트 순' sort=newest_build.
+'역세권'이라고 하면 꼭 station_within_m=500을 넣는다(빼고 찾지 않는다).
+직장·학교 같은 기준 장소에서 'N분 안'·'가까운' 곳을 찾으면 near_place(정식 이름)로 찾는다. 대중교통이면 commute_mode=transit, 걸어서면 walk, 'N분 이내'는 commute_minutes_max=N. 동네를 따로 말하지 않았으면 area는 비운다(장소가 있는 구를 짐작해 넣지 않는다). 결과의 commute(걸리는 분)를 reason과 reply에 쓴다(예: '부산소마고까지 대중교통 24분'). 기준 장소만 있고 지역이 없으면 경매(search_auctions)는 찾지 않는다.
+결과에 relaxed가 있으면 조건에 맞는 거래가 없어 넓혀 찾은 것이다. relaxed_note 내용을 reply에 꼭 말한다.
 결과에 not_applied가 있으면 그 조건은 빼고 찾았다고 꼭 말한다. 근거(reason)에는 결과의 준공연도·세대수·nearest_station 등 거리를 쓴다.
 recommend의 reply에서 개수를 말하면 items 개수와 꼭 맞춘다. recommend 결과에 dropped가 있으면 남은 개수(accepted)에 맞게 다시 답한다.
 금액은 원 단위 정수로 넘긴다(5억 = 500000000). '30평대'처럼 말하는 평형은 보통 공급 평형이라 전용 평형으로 바꿔 넣는다(전용 ≈ 공급 × 0.77).
@@ -83,6 +90,7 @@ class AgentAnswer:
     data_as_of: datetime
     rounds: int = 0
     usage: dict[str, int] = field(default_factory=dict)
+    place: dict[str, Any] | None = None  # 이번에 찾은 기준 장소(직장 등): 이름·좌표
 
 
 class AgentService:
@@ -99,9 +107,13 @@ class AgentService:
         timeout_seconds: float = TIMEOUT_SECONDS,
         places: AgentPlaces | None = None,
         stations: StationList | None = None,
+        place_search: PlaceSearch | None = None,
+        transit: CommuteRoutes | None = None,
     ):
         self._places = places
         self._stations = stations
+        self._place_search = place_search
+        self._transit = transit
         self._model = model
         self._store = store
         self._quota = quota
@@ -174,6 +186,8 @@ class AgentService:
             self._clock().date(),
             places=self._places,
             stations=self._stations,
+            place_search=self._place_search,
+            transit=self._transit,
         )
         messages = [ChatMessage(role=m["role"], text=m["text"]) for m in conversation.messages]  # type: ignore[arg-type]
         # '신축'·'10년 이내'를 연도로 바꾸려면 오늘 날짜가 필요하다
@@ -245,6 +259,7 @@ class AgentService:
             data_as_of=self._repo.data_as_of,
             rounds=rounds,
             usage={"input": tokens_in, "output": tokens_out},
+            place=tools.place if recommendations else None,
         )
 
     @staticmethod

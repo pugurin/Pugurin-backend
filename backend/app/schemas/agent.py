@@ -14,6 +14,17 @@ class AgentChatRequest(BaseModel):
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 
 
+class CommuteOut(BaseModel):
+    """기준 장소(직장 등)까지 걸리는 시간. 걷기는 직선거리로 어림한 값이다."""
+
+    place_name: str
+    place_lat: float
+    place_lng: float
+    mode: Literal["transit", "walk"]
+    minutes: int
+    transfer_count: int | None = Field(None, description="대중교통 환승 횟수. 걷기는 null")
+
+
 class ComplexRecommendation(BaseModel):
     kind: Literal["complex"] = "complex"
     complex_id: UUID
@@ -22,6 +33,8 @@ class ComplexRecommendation(BaseModel):
     lng: float
     reason: str
     latest: ComplexLatest  # /map/markers의 단지 latest와 같다
+    commute: CommuteOut | None = Field(None, description="기준 장소를 말했을 때만")
+    note: str | None = Field(None, description="조건에 맞는 거래가 없어 넓혀 찾았으면 '이 조건 거래 없음 · …'")
 
 
 class AuctionRecommendation(BaseModel):
@@ -64,6 +77,15 @@ class AppliedConditionsOut(BaseModel):
     assigned_elementary: str | None = Field(None, description="통학구역(학구도) 안 단지만 찾은 초등학교 이름")
     general_hospital_within_m: int | None = Field(None, description="종합병원까지 직선거리 최대(m)")
     sort: str | None = Field(None, description="최근 거래순이 아니면 정렬 방식")
+    near_place: str | None = Field(None, description="기준 장소(직장 등)의 찾은 이름")
+    commute_mode: Literal["transit", "walk"] | None = None
+    commute_minutes_max: int | None = Field(None, description="기준 장소까지 걸리는 시간 최대(분)")
+
+
+class AgentPlaceOut(BaseModel):
+    name: str
+    lat: float
+    lng: float
 
 
 class AgentChatData(BaseModel):
@@ -72,6 +94,7 @@ class AgentChatData(BaseModel):
     recommendations: list[Recommendation]
     needs_more_info: bool
     applied_conditions: AppliedConditionsOut | None
+    place: AgentPlaceOut | None = Field(None, description="이번 답이 기준으로 삼은 장소(직장 등). 없으면 null")
 
 
 class AgentChatResponse(BaseModel):

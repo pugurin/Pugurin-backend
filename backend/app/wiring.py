@@ -50,7 +50,7 @@ from app.services.agent_store import (
     RedisChatQuota,
     RedisConversationStore,
 )
-from app.services.agent_tools import AgentPlaces, StationList
+from app.services.agent_tools import AgentPlaces, PlaceSearch, StationList
 from app.services.analysis_service import AnalysisService
 from app.services.auction_service import AuctionService
 from app.services.auth_service import AuthService
@@ -212,6 +212,7 @@ def build_container(
     chat_model: ChatModel | None = None,
     agent_places: AgentPlaces | None = None,
     agent_stations: StationList | None = None,
+    agent_place_search: PlaceSearch | None = None,
 ) -> Container:
     as_of = latest_etl_time(clock())
     # 발송 계정이 설정돼 있을 때만 메일 기능을 켠다(테스트는 가짜 발송기를 넘긴다)
@@ -285,6 +286,8 @@ def build_container(
         agent_store, agent_quota = RedisConversationStore(redis), RedisChatQuota(redis, limits, clock)
     else:
         agent_store, agent_quota = MemoryConversationStore(), MemoryChatQuota(limits, clock)
+    # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable). AI 도우미도 같은 캐시를 쓴다
+    transit_service = TransitService(transit_source, clock)
     agent_service = AgentService(
         chat_model,
         agent_store,
@@ -296,6 +299,8 @@ def build_container(
         timeout_seconds=settings.agent_timeout_seconds,
         places=agent_places or facility_repo,
         stations=agent_stations or (address_search if isinstance(address_search, KakaoGeocoder) else None),
+        place_search=agent_place_search or (address_search if isinstance(address_search, KakaoGeocoder) else None),
+        transit=transit_service,
     )
     return Container(
         settings=settings,
@@ -337,8 +342,7 @@ def build_container(
             settings.jwt_secret,
             settings.public_web_url,
         ),
-        # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable)
-        transit_service=TransitService(transit_source, clock),
+        transit_service=transit_service,
         leisure_service=LeisureService(leisure_source, clock, finder=leisure_finder),
         transit_source=transit_source,
         auth_service=auth_service,

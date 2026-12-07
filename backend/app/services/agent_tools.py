@@ -58,6 +58,29 @@ def _range_props(name: str, unit: str) -> dict[str, Any]:
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
+_NATIVE = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9, "열": 10}
+_N = r"(\d+|한|두|세|네|다섯|여섯|일곱|여덟|아홉|열)"
+_HOME = r"(?:단지|매물|물건|경매|집|아파트|오피스텔|빌라)"
+# 답 글에서 '추천한 집 개수'로 읽히는 말만 잡는다. '3개월'·'방 3개' 같은 숫자는 보지 않는다
+_COUNT_PATTERNS = (
+    re.compile(_N + r"\s*(?:곳|군데)"),  # 2곳, 두 군데
+    re.compile(_N + r"\s*(?:개|건)(?!월)\s*(?:의\s*)?" + _HOME),  # 3개 단지, 2건의 경매
+    re.compile(_HOME + r"(?:\s*물건)?\s*" + _N + r"\s*(?:개|건)(?!월)"),  # 단지 3개, 경매 물건 2건
+)
+RETRY_RECOMMEND = (
+    "검색 결과에 없거나 겹치거나 6개를 넘는 항목 {dropped}개를 뺐어요. 남은 {accepted}개에 맞게 "
+    "recommend를 다시 부르거나 글로 다시 답하세요. 개수를 말하면 {accepted}개로 말하세요"
+)
+
+
+def reply_count_matches(text: str, count: int) -> bool:
+    """답 글이 말하는 개수가 실제 카드 수와 맞는지. 서로 다른 개수를 여러 번 말하면(나눠 말하면 합일 수 있다) 판단하지 않는다."""
+    numbers = {
+        int(n) if n.isdigit() else _NATIVE[n] for p in _COUNT_PATTERNS for n in (m.group(1) for m in p.finditer(text))
+    }
+    return len(numbers) != 1 or numbers == {count}
+
+
 def clean_text(text: str, limit: int) -> str:
     """모델이 쓴 자유 글에서 ID(UUID)를 지우고 길이를 자른다."""
     text = re.sub(r"[ \t]{2,}", " ", _UUID.sub("", text)).strip()
@@ -257,6 +280,7 @@ class AgentTools:
         self.conditions: AppliedConditions | None = None
         self._complex_conditions = False
         self.rejected_ids = 0
+        self.dropped = 0  # 마지막 recommend에서 뺀 항목 수(지어낸 ID·중복·6개 초과)
 
     async def run(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         handler = {
@@ -492,8 +516,10 @@ class AgentTools:
         self.reply = clean_text(str(args.get("reply") or ""), MAX_REPLY) or None
         picked: list[dict[str, Any]] = []
         seen = set()
+        dropped = 0
         for item in args.get("items") or []:
             if not isinstance(item, dict):
+                dropped += 1
                 continue
             if item.get("pick") is not None:
                 try:
@@ -506,15 +532,27 @@ class AgentTools:
             if card is None:
                 # 도구가 돌려주지 않은 ID(지어낸 결과)는 버린다
                 self.rejected_ids += 1
+                dropped += 1
                 continue
             if key in seen or len(picked) >= MAX_RECOMMENDATIONS:
+                dropped += 1
                 continue
             seen.add(key)
             reason = clean_text(str(item.get("reason") or ""), MAX_REASON)
             picked.append({**card, "reason": reason})
         self.recommendations = picked
+        self.dropped = dropped
         if self.rejected_ids:
             logger.warning("AI 도우미가 검색 결과에 없는 ID %d개를 추천해 버렸습니다", self.rejected_ids)
+        if dropped:
+            # 모델이 쓴 답은 뺀 항목까지 센 글이라 버리고, 남은 개수에 맞게 다시 쓰게 한다
+            self.reply = None
+            return {
+                "accepted": len(picked),
+                "dropped": dropped,
+                "kept": [c.get("name") or c.get("title") or c.get("address") for c in picked],
+                "message": RETRY_RECOMMEND.format(dropped=dropped, accepted=len(picked)),
+            }
         return {"accepted": len(picked)}
 
     def _remember(self, key: str, card: dict[str, Any]) -> None:

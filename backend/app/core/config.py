@@ -71,6 +71,12 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"  # 함수 호출을 지원하는 안정(stable) 모델
     agent_per_minute: int = 5  # 기기당 채팅 한도
     agent_per_day: int = 30  # 기기당 하루(KST 자정 기준) 채팅 한도
+    # 기기 ID를 바꿔도 걸리는 한도(0이면 끔). 프록시 뒤면 uvicorn --forwarded-allow-ips로 실제 IP를 받는다
+    agent_ip_per_minute: int = 20
+    agent_ip_per_day: int = 200
+    agent_global_per_day: int = 400  # 서비스 전체 하루 질문 수(무료 등급 하루 한도·비용 상한, 0이면 끔)
+    agent_max_output_tokens: int = 1024  # Gemini 답 길이 상한
+    agent_thinking_level: str = "low"  # Gemini 생각 단계(minimal·low·medium·high, 비우면 모델 기본값)
     agent_timeout_seconds: float = 25.0
     agent_max_tool_rounds: int = 6
 

@@ -45,6 +45,7 @@ from app.services.agent_service import AgentService
 from app.services.agent_store import (
     MemoryChatQuota,
     MemoryConversationStore,
+    QuotaLimits,
     RedisChatQuota,
     RedisConversationStore,
 )
@@ -209,7 +210,12 @@ def build_container(
     elif email_sender is None:
         email_sender = GmailSmtpSender(settings.smtp_user, settings.smtp_password)
     if chat_model is None and settings.gemini_api_key:
-        chat_model = GeminiChatModel(settings.gemini_api_key, settings.gemini_model)
+        chat_model = GeminiChatModel(
+            settings.gemini_api_key,
+            settings.gemini_model,
+            max_output_tokens=settings.agent_max_output_tokens,
+            thinking_level=settings.agent_thinking_level,
+        )
     if transit_source is None and settings.odsay_api_key:
         transit_source = OdsayClient(settings.odsay_api_key)
     db_engine = make_engine(settings.database_url) if settings.database_url else None
@@ -253,16 +259,17 @@ def build_container(
     complex_service = ComplexService(market_repo)
     auction_service = AuctionService(auction_repo, clock)
     # 채팅 기록·한도는 Redis에 둔다(여러 인스턴스). Redis가 없으면(로컬) 메모리
+    limits = QuotaLimits(
+        per_minute=settings.agent_per_minute,
+        per_day=settings.agent_per_day,
+        ip_per_minute=settings.agent_ip_per_minute,
+        ip_per_day=settings.agent_ip_per_day,
+        global_per_day=settings.agent_global_per_day,
+    )
     if redis is not None:
-        agent_store, agent_quota = (
-            RedisConversationStore(redis),
-            RedisChatQuota(redis, settings.agent_per_minute, settings.agent_per_day, clock),
-        )
+        agent_store, agent_quota = RedisConversationStore(redis), RedisChatQuota(redis, limits, clock)
     else:
-        agent_store, agent_quota = (
-            MemoryConversationStore(),
-            MemoryChatQuota(settings.agent_per_minute, settings.agent_per_day, clock),
-        )
+        agent_store, agent_quota = MemoryConversationStore(), MemoryChatQuota(limits, clock)
     agent_service = AgentService(
         chat_model,
         agent_store,

@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.core.dates import KST, latest_etl_time
 from app.repositories.ports import SourceUnavailable
 from app.repositories.types import Auction, AuctionGroup, AuctionPage, AuctionSource
-from app.services.agent_store import Conversation, MemoryChatQuota, MemoryConversationStore
+from app.services.agent_store import Conversation, MemoryChatQuota, MemoryConversationStore, QuotaLimits
 from app.services.agent_tools import LAND_NOT_READY, AgentTools
 from tests.conftest import API, FIXED_NOW
 from tests.fakes.app import create_app, sample_repo
@@ -179,10 +179,10 @@ def test_message_must_be_1_to_500_chars(message):
 
 def test_daily_quota_resets_at_kst_midnight():
     now = datetime(2026, 12, 1, 23, 0, tzinfo=KST)
-    quota = MemoryChatQuota(per_minute=100, per_day=2, now=lambda: now)
+    quota = MemoryChatQuota(QuotaLimits(per_minute=100, per_day=2), now=lambda: now)
 
     async def run():
-        return [await quota.hit("d") for _ in range(3)]
+        return [await quota.hit("d", "ip") for _ in range(3)]
 
     first, second, third = asyncio.run(run())
     assert first.allowed and second.allowed
@@ -212,13 +212,13 @@ class FakeAuctions:
         return AuctionPage(self.items, len(self.items)), FIXED_NOW
 
 
-def auction(aid: str, address: str, min_price: int, group=AuctionGroup.apartment) -> Auction:
+def auction(aid: str, address: str, min_price: int, group=AuctionGroup.apartment, region_code=None) -> Auction:
     return Auction(
         id=aid, source=AuctionSource.court, case_no="2026타경1", court_name="부산지방법원", title=f"{aid} 101동",
         usage="아파트", group=group, address=address, lat=35.16, lng=129.16, location_precise=True, complex_id=None,
         appraisal_price=500_000_000, min_price=min_price, deposit=None, fail_count=1, sale_date=date(2026, 12, 18),
         bid_start_at=None, bid_end_at=None, land_area_m2=None, building_area_m2=84.0, is_share=False, status=None,
-        closed_at=None,
+        closed_at=None, region_code=region_code,
     )  # fmt: skip
 
 
@@ -302,3 +302,57 @@ def test_recommend_caps_at_6_and_get_complex_only_for_found_ids():
     run(t, "recommend", items=[{"kind": "complex", "id": i, "reason": "r" * 300} for i in ids + ids])
     assert len(t.recommendations) == min(6, len(ids))
     assert all(len(c["reason"]) == 100 for c in t.recommendations)
+
+
+# ── Gemini 호출 줄이기(무료 등급 분당 한도) ──
+
+
+def test_search_takes_area_name_without_find_area():
+    t = tools()
+    found = run(t, "search_complexes", area="해운대", limit=5)
+    assert found["complexes"]
+    assert t.conditions.region == "해운대구"
+    assert "부산" in run(t, "search_complexes", area="서울 강남")["error"]
+    assert run(t, "search_auctions", area="해운대") == {"total": 0, "auctions": []}
+
+
+def test_tool_specs_drop_find_area_and_search_by_area_name():
+    from app.services.agent_tools import TOOL_SPECS
+
+    specs = {s.name: s for s in TOOL_SPECS}
+    assert "find_area" not in specs
+    for name in ("search_complexes", "search_auctions"):
+        assert specs[name].parameters["required"] == ["area"]
+    assert "reply" in specs["recommend"].parameters["required"]
+
+
+def test_finishes_in_two_model_calls_when_recommend_carries_the_reply():
+    def search(_):
+        return call("search_complexes", area="해운대", price_max=1_000_000_000)
+
+    def recommend(messages):
+        first = last_result(messages)["complexes"][0]["complex_id"]
+        return call(
+            "recommend",
+            items=[{"kind": "complex", "id": first, "reason": "최근 매매"}],
+            reply="해운대구 10억 이하 단지를 골랐어요.",
+        )
+
+    model = ScriptedModel(search, recommend, final="이 글은 쓰이면 안 돼요")
+    with client_with(model) as c:
+        body = chat(c, "해운대 10억 이하 아파트").json()["data"]
+    assert len(model.calls) == 2
+    assert body["reply"] == "해운대구 10억 이하 단지를 골랐어요."
+    assert len(body["recommendations"]) == 1
+
+
+def test_asks_back_in_one_model_call():
+    model = ScriptedModel(
+        lambda _: call("recommend", items=[], needs_more_info=True, reply="어느 지역에서 찾으세요?"),
+        final="쓰이면 안 돼요",
+    )
+    with client_with(model) as c:
+        body = chat(c, "아파트 사고 싶어").json()["data"]
+    assert len(model.calls) == 1
+    assert body["reply"] == "어느 지역에서 찾으세요?"
+    assert body["needs_more_info"] is True

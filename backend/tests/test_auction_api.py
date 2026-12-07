@@ -347,3 +347,30 @@ def test_discount_sort_compares_the_minimum_price_with_the_average(auction_avg_d
     assert five["recent_trade_supply_area_pyeong"] is None  # 건축물대장으로 못 채운 평형
     # 최근 1건 기준이면 5번(0.50)이 먼저지만, 평균 기준이면 6번(0.58)이 5번(0.81)보다 먼저
     assert by_discount == ["CA-41-2025-1006-1", "CA-41-2025-1005-1"]
+
+
+def test_region_code_and_min_price_are_filtered_in_sql(auction_api_db):
+    """AI 추천이 쓰는 필터: 지역(법정동 코드 앞자리, 코드 없는 물건은 남김)과 최저가 범위를 DB에서 거른다."""
+    from app.repositories.postgres.auctions import PostgresAuctionRepository
+    from app.repositories.types import AuctionFilter, AuctionSort, Range
+
+    async def go():
+        engine = make_engine(auction_api_db)
+        repo = PostgresAuctionRepository(engine)
+        search = lambda flt: repo.search(flt, today=FIXED_NOW.date(), sort=AuctionSort.sale_date, offset=0, limit=50)  # noqa: E731
+        everything = (await search(AuctionFilter())).items
+        nowhere = (await search(AuctionFilter(region_code="99999"))).items
+        coded = [a for a in everything if a.region_code]
+        prefix = coded[0].region_code[:5] if coded else "26350"
+        here = (await search(AuctionFilter(region_code=prefix))).items
+        prices = sorted(a.min_price for a in everything if a.min_price is not None)
+        cheap = (await search(AuctionFilter(min_price=Range(None, prices[0])))).items
+        await engine.dispose()
+        return everything, nowhere, here, prefix, prices, cheap
+
+    everything, nowhere, here, prefix, prices, cheap = asyncio.run(go())
+    assert any(a.region_code for a in everything)  # 지오코딩한 법정동 코드를 읽어 온다
+    assert all(a.region_code is None for a in nowhere)  # 코드가 다른 물건은 빠지고 코드 없는 물건만 남는다
+    assert all(a.region_code is None or a.region_code.startswith(prefix) for a in here)
+    assert len(here) > len(nowhere)
+    assert cheap and all(a.min_price is not None and a.min_price <= prices[0] for a in cheap)

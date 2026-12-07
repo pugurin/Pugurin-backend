@@ -6,6 +6,8 @@
 """
 
 import logging
+import math
+import re
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -37,7 +39,8 @@ MAX_RESULTS = 20
 MAX_RECOMMENDATIONS = 6
 MAX_FOUND = 200  # 대화 하나에 적어 두는 카드 수
 MAX_REASON = 100
-AUCTION_SCAN = 500  # 지역 범위에서 훑어볼 경매 물건 수(가격은 조회 뒤 거른다)
+AUCTION_SCAN = 100  # 지역·가격은 DB에서 거르고, 법정동 코드가 없는 물건만 조회 뒤 구 이름으로 거른다
+MAX_REPLY = 600  # 사용자에게 보일 답 길이 상한
 BUSAN_PREFIX = "26"
 LAND_NOT_READY = "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"
 
@@ -52,17 +55,18 @@ def _range_props(name: str, unit: str) -> dict[str, Any]:
     }
 
 
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+def clean_text(text: str, limit: int) -> str:
+    """모델이 쓴 자유 글에서 ID(UUID)를 지우고 길이를 자른다."""
+    text = re.sub(r"[ \t]{2,}", " ", _UUID.sub("", text)).strip()
+    return text[:limit].rstrip()
+
+
+_PICK = {"type": "integer", "description": "지난 답에서 추천한 순번(1부터). 기록의 [추천한 목록: 1. 이름 …] 번호"}
+
 TOOL_SPECS: list[ToolSpec] = [
-    ToolSpec(
-        "find_area",
-        "지역 이름(예: '해운대', '부산진구 전포동')을 부산의 구·군 또는 법정동으로 찾는다. 검색 도구를 쓰기 전에 먼저 부른다. "
-        "부산 밖이거나 모르는 지역이면 found=false.",
-        {
-            "type": "object",
-            "properties": {"query": {"type": "string", "description": "사용자가 말한 지역 이름"}},
-            "required": ["query"],
-        },
-    ),
     ToolSpec(
         "search_complexes",
         "지역 안에서 조건에 맞는 최근 실거래가 있는 단지(아파트·오피스텔·연립다세대)를 최근 거래 순으로 찾는다. "
@@ -71,7 +75,10 @@ TOOL_SPECS: list[ToolSpec] = [
         {
             "type": "object",
             "properties": {
-                "area_code": {"type": "string", "description": "find_area가 돌려준 area_code"},
+                "area": {
+                    "type": "string",
+                    "description": "사용자가 말한 지역 이름 그대로(예: '해운대', '부산진구 전포동'). 부산만 찾을 수 있다",
+                },
                 "property_type": {"type": "string", "enum": _HOME_TYPES, "description": "기본 apartment"},
                 "deal_type": {
                     "type": "string",
@@ -85,7 +92,7 @@ TOOL_SPECS: list[ToolSpec] = [
                 "period_months": {"type": "integer", "description": "최근 몇 개월 거래(1~36, 기본 12)"},
                 "limit": {"type": "integer", "description": "최대 개수(1~20, 기본 10)"},
             },
-            "required": ["area_code"],
+            "required": ["area"],
         },
     ),
     ToolSpec(
@@ -94,7 +101,10 @@ TOOL_SPECS: list[ToolSpec] = [
         {
             "type": "object",
             "properties": {
-                "area_code": {"type": "string", "description": "find_area가 돌려준 area_code"},
+                "area": {
+                    "type": "string",
+                    "description": "사용자가 말한 지역 이름 그대로(예: '해운대', '부산진구 전포동'). 부산만 찾을 수 있다",
+                },
                 "property_group": {
                     "type": "string",
                     "enum": _AUCTION_GROUPS,
@@ -105,25 +115,28 @@ TOOL_SPECS: list[ToolSpec] = [
                 "sort": {"type": "string", "enum": ["sale_date", "min_price_ratio", "min_price"]},
                 "limit": {"type": "integer", "description": "최대 개수(1~20, 기본 10)"},
             },
-            "required": ["area_code"],
+            "required": ["area"],
         },
     ),
     ToolSpec(
         "get_complex",
-        "검색 결과에 나온 단지 하나의 상세(준공연도·세대수·평형)와 최근 거래 10건.",
+        "검색 결과에 나온 단지 하나의 상세(준공연도·세대수·평형)와 최근 거래 10건. "
+        "검색 결과의 complex_id나, 지난 답에서 추천한 순번(pick) 중 하나로 고른다.",
         {
             "type": "object",
             "properties": {
                 "complex_id": {"type": "string"},
+                "pick": _PICK,
                 "deal_type": {"type": "string", "enum": ["sale", "jeonse", "monthly"], "description": "기본 sale"},
             },
-            "required": ["complex_id"],
         },
     ),
     ToolSpec(
         "recommend",
-        "최종 추천을 확정한다. 답하기 전에 한 번만 부른다. id는 검색 도구가 돌려준 것만 쓴다(최대 6개). "
-        "reason은 사용자에게 보일 한 줄 근거(가격·평형·날짜). 지역이나 예산을 되묻는 답이면 items는 비우고 needs_more_info=true.",
+        "추천과 최종 답을 한 번에 확정한다. 마지막에 한 번만 부르고, 부르면 대화가 끝난다. id는 검색 도구가 돌려준 것만 쓴다(최대 6개). "
+        "지난 답에서 추천한 것을 다시 고르려면 id 대신 pick(순번)을 쓴다. "
+        "reason은 사용자에게 보일 한 줄 근거(가격·평형·날짜). reply는 사용자에게 그대로 보일 최종 답(쉬운 한국어 3~4문장, ID 없이). "
+        "지역이나 예산을 되묻는 답이면 items는 비우고 needs_more_info=true, reply에 질문을 쓴다.",
         {
             "type": "object",
             "properties": {
@@ -134,14 +147,16 @@ TOOL_SPECS: list[ToolSpec] = [
                         "properties": {
                             "kind": {"type": "string", "enum": ["complex", "auction"]},
                             "id": {"type": "string"},
+                            "pick": _PICK,
                             "reason": {"type": "string"},
                         },
-                        "required": ["kind", "id", "reason"],
+                        "required": ["kind", "reason"],
                     },
                 },
                 "needs_more_info": {"type": "boolean"},
+                "reply": {"type": "string", "description": "사용자에게 그대로 보일 최종 답"},
             },
-            "required": ["items"],
+            "required": ["items", "reply"],
         },
     ),
 ]
@@ -156,9 +171,12 @@ def _num(args: dict, name: str) -> float | None:
     if value is None:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
         raise ToolInputError(f"{name}는 숫자여야 합니다") from None
+    if not math.isfinite(number):  # "nan"·"inf"·"1e400"은 float()를 통과하지만 int()·round()에서 터진다
+        raise ToolInputError(f"{name}는 유한한 숫자여야 합니다")
+    return number
 
 
 def _int(args: dict, name: str, default: int, low: int, high: int) -> int:
@@ -235,6 +253,7 @@ class AgentTools:
         self.recommendations: list[dict[str, Any]] = []
         self.needs_more_info = False
         self.recommended = False
+        self.reply: str | None = None  # recommend가 함께 준 최종 답. 있으면 모델을 한 번 더 부르지 않는다
         self.conditions: AppliedConditions | None = None
         self._complex_conditions = False
         self.rejected_ids = 0
@@ -272,19 +291,28 @@ class AgentTools:
             self._conv.areas[h.code] = {"name": h.name, "level": h.level, "bbox": list(h.bbox)}
         return {"found": True, "areas": [{"area_code": h.code, "name": h.name, "level": h.level} for h in hits]}
 
-    def _area(self, args: dict) -> tuple[str, dict]:
+    async def _area(self, args: dict) -> tuple[str, dict]:
+        """지역 이름(area)을 바로 찾는다. 무료 등급 분당 한도를 아끼려고 find_area 호출을 따로 거치지 않는다."""
         code = str(args.get("area_code") or "")
-        area = self._conv.areas.get(code)
-        if area is None:
-            raise ToolInputError("모르는 area_code입니다. 먼저 find_area로 지역을 찾으세요")
-        return code, area
+        if code in self._conv.areas:
+            return code, self._conv.areas[code]
+        name = str(args.get("area") or "").strip()
+        if not name:
+            raise ToolInputError("area에 지역 이름을 넣으세요(또는 find_area로 찾은 area_code)")
+        hits = [h for h in await self._repo.search_regions(name, 5) if h.code.startswith(BUSAN_PREFIX)]
+        if not hits:
+            raise ToolInputError("부산 밖이거나 모르는 지역이라 데이터가 없어요")
+        h = hits[0]
+        area = {"name": h.name, "level": h.level, "bbox": list(h.bbox)}
+        self._conv.areas[h.code] = area
+        return h.code, area
 
     # ── 단지 ──
 
     async def _search_complexes(self, args: dict) -> dict:
         if args.get("property_type") == "land":
             return {"error": LAND_NOT_READY}
-        code, area = self._area(args)
+        code, area = await self._area(args)
         flt = TransactionFilter(
             property_type=_enum(PropertyType, args, "property_type", PropertyType.apartment),
             deal_type=_enum(DealType, args, "deal_type", DealType.sale),
@@ -338,8 +366,20 @@ class AgentTools:
             )
         return {"total": len(rows), "complexes": items}
 
+    def _picked(self, pick: Any) -> str:
+        """지난 답의 순번(1부터) → found 키."""
+        try:
+            n = int(pick)
+        except (TypeError, ValueError, OverflowError):
+            raise ToolInputError("pick은 지난 답에서 추천한 순번(1부터)이어야 합니다") from None
+        if not 1 <= n <= len(self._conv.picks):
+            raise ToolInputError(f"지난 답에서 추천한 것은 {len(self._conv.picks)}개입니다")
+        return self._conv.picks[n - 1]
+
     async def _get_complex(self, args: dict) -> dict:
-        key = f"complex:{args.get('complex_id')}"
+        key = self._picked(args["pick"]) if args.get("pick") is not None else f"complex:{args.get('complex_id')}"
+        if not key.startswith("complex:"):
+            raise ToolInputError("그 순번은 단지가 아니라 경매 물건입니다")
         if key not in self._conv.found:
             raise ToolInputError("검색 결과에 나온 complex_id만 쓸 수 있습니다")
         complex_id = UUID(self._conv.found[key]["complex_id"])
@@ -384,7 +424,7 @@ class AgentTools:
     async def _search_auctions(self, args: dict) -> dict:
         if args.get("property_group") == "land":
             return {"error": LAND_NOT_READY}
-        code, area = self._area(args)
+        code, area = await self._area(args)
         group = _enum(AuctionGroup, args, "property_group", None)
         if group == AuctionGroup.land:
             return {"error": LAND_NOT_READY}
@@ -392,12 +432,14 @@ class AgentTools:
         price = _range(args, "price")
         sort = _enum(AuctionSort, args, "sort", AuctionSort.sale_date)
         flt = AuctionFilter(
-            bbox=BBox(*area["bbox"]), groups=groups, exclude_share=bool(args.get("exclude_share", True))
+            bbox=BBox(*area["bbox"]),
+            groups=groups,
+            exclude_share=bool(args.get("exclude_share", True)),
+            region_code=code,
+            min_price=price,
         )
         page, _ = await self._auctions.search(flt, sort=sort, page=1, page_size=AUCTION_SCAN)
-        # 경매 물건에는 법정동 코드가 없어 주소에 지역 이름이 다 들어 있는지로 범위를 좁힌다
-        words = area["name"].split()
-        matched = [a for a in page.items if all(w in a.address for w in words) and price.accepts(a.min_price)]
+        matched = [a for a in page.items if _in_area(a, code, area["name"]) and price.accepts(a.min_price)]
         limit = _int(args, "limit", 10, 1, MAX_RESULTS)
         if not self._complex_conditions:
             self.conditions = AppliedConditions(
@@ -447,12 +489,19 @@ class AgentTools:
     async def _recommend(self, args: dict) -> dict:
         self.recommended = True
         self.needs_more_info = bool(args.get("needs_more_info"))
+        self.reply = clean_text(str(args.get("reply") or ""), MAX_REPLY) or None
         picked: list[dict[str, Any]] = []
         seen = set()
         for item in args.get("items") or []:
             if not isinstance(item, dict):
                 continue
-            key = f"{item.get('kind')}:{item.get('id')}"
+            if item.get("pick") is not None:
+                try:
+                    key = self._picked(item["pick"])
+                except ToolInputError:
+                    key = ""
+            else:
+                key = f"{item.get('kind')}:{item.get('id')}"
             card = self._conv.found.get(key)
             if card is None:
                 # 도구가 돌려주지 않은 ID(지어낸 결과)는 버린다
@@ -461,7 +510,7 @@ class AgentTools:
             if key in seen or len(picked) >= MAX_RECOMMENDATIONS:
                 continue
             seen.add(key)
-            reason = str(item.get("reason") or "").strip()[:MAX_REASON]
+            reason = clean_text(str(item.get("reason") or ""), MAX_REASON)
             picked.append({**card, "reason": reason})
         self.recommendations = picked
         if self.rejected_ids:
@@ -474,3 +523,15 @@ class AgentTools:
         found[key] = card
         while len(found) > MAX_FOUND:
             found.pop(next(iter(found)))
+
+
+def _in_area(a, code: str, name: str) -> bool:
+    """경매 물건이 찾는 지역 안인지. 법정동 코드가 있으면 코드로, 없으면 주소의 구·군 이름(띄어쓰기 단위)으로 본다.
+
+    도로명 주소에는 동 이름이 없어 동까지 글자로 비교하면 빠지고, 글자 포함으로 비교하면 '서구'가 '강서구'에 맞는다.
+    """
+    if a.region_code:
+        return a.region_code.startswith(code)
+    tokens = a.address.split()
+    districts = [w for w in name.split() if w.endswith(("구", "군"))] or name.split()[:1]
+    return all(w in tokens for w in districts)

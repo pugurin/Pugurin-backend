@@ -346,6 +346,9 @@ class AuctionFilter:
     groups: tuple[AuctionGroup, ...] = ()
     include_closed: bool = False
     exclude_share: bool = False
+    # 법정동 코드 앞자리(구 5자리·동 10자리). 코드가 없는(지오코딩 못 한) 물건은 거르지 않고 남긴다
+    region_code: str | None = None
+    min_price: Range = Range()  # 최저 매각가(원)
 
 
 @dataclass(frozen=True)
@@ -377,6 +380,7 @@ class Auction:
     schedule: tuple[dict, ...] = ()
     results: tuple[dict, ...] = ()
     recent_trade: RecentTrade | None = None
+    region_code: str | None = None  # 지오코딩으로 얻은 법정동 코드
 
 
 @dataclass(frozen=True)

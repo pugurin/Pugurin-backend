@@ -27,6 +27,7 @@
 | 실시간 통신      | FastAPI WebSocket + Redis pub/sub                               |
 | 배치             | 별도 ETL 워커 컨테이너 + 스케줄러(cron 또는 APScheduler)         |
 | 푸시             | FCM (APNs는 FCM 경유)                                           |
+| AI(매물 추천 채팅) | Gemini API(`google-genai`, 서버 키). 사용자 메시지가 Google로 전달됨 — 처리방침 위탁·국외 이전 항목 필요 |
 | 파일             | S3 호환 스토리지, presigned URL, `public/`·`private/` prefix 분리 |
 | 테스트           | pytest + testcontainers(PostGIS, Redis)                         |
 | 실행/배포        | Docker Compose (api, worker, db, redis)                         |

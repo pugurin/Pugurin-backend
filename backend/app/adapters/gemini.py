@@ -5,6 +5,8 @@
 - 모델이 준 내용(`raw`)은 같은 요청 안에서 그대로 돌려준다(Gemini 3의 thought signature를 잃지 않게).
 """
 
+import math
+import re
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -13,6 +15,25 @@ from google import genai
 from google.genai import errors, types
 
 from app.repositories.ports import SourceUnavailable
+
+DEFAULT_RETRY_SECONDS = 60
+# 안전 필터 등으로 답이 막힌 종료 이유. 이때는 "결과 없음"이 아니라 따로 안내한다
+_BLOCKED = {
+    types.FinishReason.SAFETY,
+    types.FinishReason.RECITATION,
+    types.FinishReason.BLOCKLIST,
+    types.FinishReason.PROHIBITED_CONTENT,
+    types.FinishReason.SPII,
+}
+
+
+class ModelRateLimited(SourceUnavailable):
+    """Gemini 할당량 초과(429 RESOURCE_EXHAUSTED). limit은 RPM·TPM·RPD 중 무엇이었는지(모르면 unknown)."""
+
+    def __init__(self, retry_after: int, limit: str):
+        super().__init__(f"Gemini 할당량 초과({limit})")
+        self.retry_after = retry_after
+        self.limit = limit
 
 
 @dataclass(frozen=True)
@@ -52,13 +73,17 @@ class ModelReply:
     input_tokens: int = 0
     output_tokens: int = 0
     raw: Any = None
+    blocked: bool = False  # 안전 필터 등으로 답이 막혔다
 
 
 class ChatModel(Protocol):
     async def generate(
         self, system: str, messages: list[ChatMessage], tools: list[ToolSpec], *, allow_tools: bool
     ) -> ModelReply:
-        """다음 답 하나. `allow_tools=False`면 도구를 부르지 않고 글로만 답하게 한다. 장애·한도면 SourceUnavailable."""
+        """다음 답 하나. `allow_tools=False`면 도구를 부르지 않고 글로만 답하게 한다.
+
+        Gemini 할당량 초과면 ModelRateLimited, 그 밖의 장애면 SourceUnavailable.
+        """
         ...
 
 
@@ -74,8 +99,35 @@ def _content(message: ChatMessage) -> types.Content:
     return types.Content(role=message.role, parts=[types.Part(text=message.text or "")])
 
 
+def _rate_limit(details: Any) -> tuple[int, str]:
+    """429 응답 본문에서 (다시 시도할 초, 한도 종류). RetryInfo·QuotaFailure가 없으면 (60, unknown)."""
+    error = details.get("error", details) if isinstance(details, dict) else {}
+    retry, kind = DEFAULT_RETRY_SECONDS, "unknown"
+    for d in (error.get("details") if isinstance(error, dict) else None) or []:
+        if not isinstance(d, dict):
+            continue
+        t = str(d.get("@type", ""))
+        if t.endswith("RetryInfo") and (m := re.fullmatch(r"(\d+(?:\.\d+)?)s", str(d.get("retryDelay", "")))):
+            retry = max(1, math.ceil(float(m.group(1))))
+        elif t.endswith("QuotaFailure"):
+            for v in d.get("violations") or []:
+                quota = f"{v.get('quotaId', '')} {v.get('quotaMetric', '')}" if isinstance(v, dict) else ""
+                if "PerDay" in quota:
+                    kind = "RPD"
+                elif "PerMinute" in quota:
+                    kind = "TPM" if "token" in quota.lower() else "RPM"
+                if kind != "unknown":
+                    break
+    return retry, kind
+
+
 def _reply(response: types.GenerateContentResponse) -> ModelReply:
-    content = response.candidates[0].content if response.candidates else None
+    candidate = response.candidates[0] if response.candidates else None
+    feedback = response.prompt_feedback
+    blocked = bool(feedback and feedback.block_reason) or (
+        candidate is not None and candidate.finish_reason in _BLOCKED
+    )
+    content = candidate.content if candidate else None
     parts = (content.parts if content else None) or []
     calls = tuple(
         ToolCall(p.function_call.name or "", dict(p.function_call.args or {}), p.function_call.id)
@@ -90,13 +142,24 @@ def _reply(response: types.GenerateContentResponse) -> ModelReply:
         input_tokens=(usage.prompt_token_count or 0) if usage else 0,
         output_tokens=((usage.candidates_token_count or 0) + (usage.thoughts_token_count or 0)) if usage else 0,
         raw=content,
+        blocked=blocked,
     )
 
 
 class GeminiChatModel:
-    def __init__(self, api_key: str, model: str, *, client: genai.Client | None = None):
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        *,
+        max_output_tokens: int = 1024,
+        thinking_level: str = "",
+        client: genai.Client | None = None,
+    ):
         self._client = client or genai.Client(api_key=api_key)
         self._model = model
+        self._max_output_tokens = max_output_tokens  # 답 길이 상한(긴 답이 기록에 쌓여 다음 입력을 키우지 않게)
+        self._thinking_level = thinking_level  # 비우면 모델 기본값
 
     async def generate(
         self, system: str, messages: list[ChatMessage], tools: list[ToolSpec], *, allow_tools: bool
@@ -116,12 +179,20 @@ class GeminiChatModel:
             ],
             tool_config=types.ToolConfig(function_calling_config=types.FunctionCallingConfig(mode=mode)),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            max_output_tokens=self._max_output_tokens,
+            thinking_config=(
+                types.ThinkingConfig(thinking_level=types.ThinkingLevel(self._thinking_level.upper()))
+                if self._thinking_level
+                else None
+            ),
         )
         try:
             response = await self._client.aio.models.generate_content(
                 model=self._model, contents=[_content(m) for m in messages], config=config
             )
         except errors.APIError as e:
+            if e.code == 429:
+                raise ModelRateLimited(*_rate_limit(e.details)) from None
             # 메시지 본문은 남기지 않는다(요청 내용이 섞일 수 있다)
             raise SourceUnavailable(f"Gemini 호출 실패: {e.code} {e.status}") from None
         except (httpx.HTTPError, OSError) as e:

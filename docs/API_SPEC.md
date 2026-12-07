@@ -1079,7 +1079,10 @@
       "region": "해운대구", "property_type": "apartment", "deal_type": "sale",
       "price_min": null, "price_max": 500000000, "deposit_min": null, "deposit_max": null,
       "monthly_rent_min": null, "monthly_rent_max": null,
-      "exclusive_area_pyeong_min": 23.0, "exclusive_area_pyeong_max": 31.0
+      "exclusive_area_pyeong_min": 23.0, "exclusive_area_pyeong_max": 31.0,
+      "build_year_min": null, "build_year_max": null, "household_min": null,
+      "station_within_m": null, "elementary_within_m": null, "assigned_elementary": null,
+      "general_hospital_within_m": null, "sort": null
     }
   },
   "meta": { "data_as_of": "2026-12-01T04:00:00+09:00", "reporting_lag_notice": true }
@@ -1091,6 +1094,8 @@
 - `reply`가 개수를 말하면(예: "3곳을 찾았어요") `recommendations` 개수와 맞춘다. 모델이 검색 결과에 없거나 겹치거나 6개를 넘게 추천해 빠진 게 있으면 남은 개수로 다시 쓰게 하고(Gemini 1번 더), 그래도 개수가 다르면 "찾은 결과 N개를 정리했어요…"로 바꾼다. 카드가 0개면 찾았다고 말하지 않는다
 - `needs_more_info`: 지역이나 예산이 없어 되물었으면 `true`이고 `recommendations`는 빈 배열, `applied_conditions`는 `null`
 - `applied_conditions`: 실제 검색에 쓴 조건(단지 검색이 있으면 그 조건, 경매만 찾았으면 경매 조건으로 `deal_type: null`, `property_type`은 경매 용도이거나 전부면 `null`). 검색을 안 했으면 `null`. 면적은 **전용 평**이다. 사용자가 말한 "30평대"(보통 공급 평형)는 모델이 전용(약 ×0.77)으로 바꿔 넣는다
+- 복잡한 조건(단지 검색만): 준공연도(`build_year_min/max`, "신축"은 최근 5년), 세대수(`household_min`, "대단지"는 1000), 가장 가까운 지하철역·초등학교·종합병원까지 직선거리(`station_within_m`·`elementary_within_m`·`general_hospital_within_m`, m), 초등학교 통학구역(학구도) 안(`assigned_elementary`, 실제로 찾은 학교 이름), 정렬(`sort`: `price_asc`·`price_desc`·`newest_build`·`households_desc`·`station_near`, 최근 거래순이면 `null`). 쓰지 않은 조건은 `null`
+  - 역은 카카오 카테고리 검색(지하철역)으로 부산 전체를 하루 한 번 받아 메모리에 두고, 학교·병원·학구도는 DB에서 읽는다. 원천이 없거나 준비 전이면 그 조건은 빼고 찾고(`applied_conditions`에서도 `null`), 모델이 그렇다고 답한다
 - 토지는 아직 추천하지 않는다("토지 추천은 아직 준비 중이에요" 안내). 부산 밖 지역은 "데이터 없음"으로 답한다. 가격 전망·투자 권유는 하지 않는다
 - 한 요청에서 도구 호출 반복은 최대 6회(한 번에 부르는 도구는 4개까지), 넘으면 그때까지 찾은 결과로 답한다. 전체 25초 안에 못 끝나면 `503`. 보통 질문은 Gemini 호출 2번(검색 → `recommend`가 최종 답까지)으로 끝난다
 - 한도(넘으면 `429 RATE_LIMITED`와 `Retry-After`, 공통 분당 한도와 별개, 0이면 끔):

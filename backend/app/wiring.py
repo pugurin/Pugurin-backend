@@ -50,6 +50,7 @@ from app.services.agent_store import (
     RedisChatQuota,
     RedisConversationStore,
 )
+from app.services.agent_tools import AgentPlaces, StationList
 from app.services.analysis_service import AnalysisService
 from app.services.auction_service import AuctionService
 from app.services.auth_service import AuthService
@@ -209,6 +210,8 @@ def build_container(
     leisure_finder: PlaceFinder | None = None,
     email_sender: EmailSender | None = None,
     chat_model: ChatModel | None = None,
+    agent_places: AgentPlaces | None = None,
+    agent_stations: StationList | None = None,
 ) -> Container:
     as_of = latest_etl_time(clock())
     # 발송 계정이 설정돼 있을 때만 메일 기능을 켠다(테스트는 가짜 발송기를 넘긴다)
@@ -291,6 +294,8 @@ def build_container(
         clock,
         max_tool_rounds=settings.agent_max_tool_rounds,
         timeout_seconds=settings.agent_timeout_seconds,
+        places=agent_places or facility_repo,
+        stations=agent_stations or (address_search if isinstance(address_search, KakaoGeocoder) else None),
     )
     return Container(
         settings=settings,

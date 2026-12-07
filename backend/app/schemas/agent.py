@@ -56,6 +56,14 @@ class AppliedConditionsOut(BaseModel):
     monthly_rent_max: int | None
     exclusive_area_pyeong_min: float | None
     exclusive_area_pyeong_max: float | None
+    build_year_min: int | None = None
+    build_year_max: int | None = None
+    household_min: int | None = None
+    station_within_m: int | None = Field(None, description="지하철역까지 직선거리 최대(m)")
+    elementary_within_m: int | None = Field(None, description="가장 가까운 초등학교까지 직선거리 최대(m)")
+    assigned_elementary: str | None = Field(None, description="통학구역(학구도) 안 단지만 찾은 초등학교 이름")
+    general_hospital_within_m: int | None = Field(None, description="종합병원까지 직선거리 최대(m)")
+    sort: str | None = Field(None, description="최근 거래순이 아니면 정렬 방식")
 
 
 class AgentChatData(BaseModel):

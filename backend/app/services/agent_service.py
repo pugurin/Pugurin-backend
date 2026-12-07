@@ -20,8 +20,10 @@ from app.services.agent_store import ChatQuota, Conversation, ConversationBusy, 
 from app.services.agent_tools import (
     MAX_REPLY,
     TOOL_SPECS,
+    AgentPlaces,
     AgentTools,
     AppliedConditions,
+    StationList,
     clean_text,
     reply_count_matches,
 )
@@ -51,6 +53,10 @@ SYSTEM_PROMPT = """너는 '푸구린' 앱의 부산 부동산 실거래·경매 
 6. 부산 밖 지역은 데이터가 없다고 말한다. 토지 추천은 아직 준비 중이라 "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"라고 답한다.
 
 진행 순서(호출을 아껴 짧게): 사용자가 말한 지역 이름을 area에 그대로 넣어 search_complexes·search_auctions를 한 번에(필요하면 같이) 부르고 → recommend 한 번으로 최대 6개와 최종 답(reply)을 함께 확정한다. recommend를 부르면 대화가 끝나므로 따로 글로 답하지 않는다.
+여러 조건은 search_complexes 한 번에 다 넣는다. 말 → 조건: '신축' build_year_min=올해-5, 'N년 이내' build_year_min=올해-N, '구축' build_year_max,
+'대단지' household_min=1000, '역세권'·'역 가까운' station_within_m=500, '초품아'·'초등학교 가까운' elementary_within_m=400,
+'OO초 배정'·'OO초 학군' assigned_elementary='OO초', '큰 병원 가까운' general_hospital_within_m=2000, '싼 순' sort=price_asc, '새 아파트 순' sort=newest_build.
+결과에 not_applied가 있으면 그 조건은 빼고 찾았다고 꼭 말한다. 근거(reason)에는 결과의 준공연도·세대수·nearest_station 등 거리를 쓴다.
 recommend의 reply에서 개수를 말하면 items 개수와 꼭 맞춘다. recommend 결과에 dropped가 있으면 남은 개수(accepted)에 맞게 다시 답한다.
 금액은 원 단위 정수로 넘긴다(5억 = 500000000). '30평대'처럼 말하는 평형은 보통 공급 평형이라 전용 평형으로 바꿔 넣는다(전용 ≈ 공급 × 0.77).
 답에는 ID를 쓰지 않는다. 추천 목록은 앱이 카드로 따로 보여 준다.
@@ -90,7 +96,11 @@ class AgentService:
         *,
         max_tool_rounds: int = MAX_TOOL_ROUNDS,
         timeout_seconds: float = TIMEOUT_SECONDS,
+        places: AgentPlaces | None = None,
+        stations: StationList | None = None,
     ):
+        self._places = places
+        self._stations = stations
         self._model = model
         self._store = store
         self._quota = quota
@@ -156,15 +166,24 @@ class AgentService:
         return Conversation(id=str(uuid4()), device_id=device_id)
 
     async def _answer(self, model: ChatModel, conversation: Conversation, message: str) -> AgentAnswer:
-        tools = AgentTools(self._repo, self._auctions, conversation, self._clock().date())
+        tools = AgentTools(
+            self._repo,
+            self._auctions,
+            conversation,
+            self._clock().date(),
+            places=self._places,
+            stations=self._stations,
+        )
         messages = [ChatMessage(role=m["role"], text=m["text"]) for m in conversation.messages]  # type: ignore[arg-type]
+        # '신축'·'10년 이내'를 연도로 바꾸려면 오늘 날짜가 필요하다
+        system = f"{SYSTEM_PROMPT}\n오늘은 {self._clock().date().isoformat()}이다."
         messages.append(ChatMessage(role="user", text=message))
         text: str | None = None
         blocked = False
         tokens_in = tokens_out = rounds = 0
         while True:
             allow_tools = rounds < self._max_rounds
-            reply = await model.generate(SYSTEM_PROMPT, messages, TOOL_SPECS, allow_tools=allow_tools)
+            reply = await model.generate(system, messages, TOOL_SPECS, allow_tools=allow_tools)
             tokens_in += reply.input_tokens
             tokens_out += reply.output_tokens
             if reply.blocked:

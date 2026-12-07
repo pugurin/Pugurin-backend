@@ -47,3 +47,11 @@ class BBox:
         if not (-180 <= min_lng <= max_lng <= 180 and -90 <= min_lat <= max_lat <= 90):
             raise validation_error(field, "bbox 좌표 범위가 올바르지 않습니다")
         return cls(min_lng, min_lat, max_lng, max_lat)
+
+
+def distance_m(lat1: float, lng1: float, lat2: float, lng2: float) -> int:
+    """두 좌표 사이 직선거리(m, 하버사인)."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return round(2 * 6_371_000 * math.asin(math.sqrt(a)))

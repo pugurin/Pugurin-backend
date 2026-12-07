@@ -105,7 +105,7 @@ _SELECT = f"""
            cx.id AS complex_id,
            a.appraisal_price, a.min_price, a.deposit, a.fail_count, a.sale_date, a.bid_start_at, a.bid_end_at,
            a.land_area_m2::float8 AS land_area_m2, a.building_area_m2::float8 AS building_area_m2,
-           a.is_share, a.status, a.closed_at, a.schedule, a.results,
+           a.is_share, a.status, a.closed_at, a.schedule, a.results, a.region_code,
            rt.price AS recent_trade_price, rt.contract_date AS recent_trade_date,
            rt.exclusive_area_m2 AS recent_trade_area_m2, rt.n AS recent_trade_count,
            rt.avg_price AS recent_trade_avg_price, cx.supply_area_pyeong AS recent_trade_supply_area_pyeong
@@ -187,6 +187,15 @@ class PostgresAuctionRepository:
             clauses.append("a.location && ST_MakeEnvelope(:min_lng, :min_lat, :max_lng, :max_lat, 4326)")
             b = flt.bbox
             params.update(min_lng=b.min_lng, min_lat=b.min_lat, max_lng=b.max_lng, max_lat=b.max_lat)
+        if flt.region_code:
+            clauses.append("(a.region_code IS NULL OR a.region_code LIKE :region_prefix)")
+            params["region_prefix"] = flt.region_code + "%"
+        if flt.min_price.min is not None:
+            clauses.append("a.min_price >= :min_price_min")
+            params["min_price_min"] = round(flt.min_price.min)
+        if flt.min_price.max is not None:
+            clauses.append("a.min_price <= :min_price_max")
+            params["min_price_max"] = round(flt.min_price.max)
         if flt.complex_id is not None:
             clauses.append("a.pnu IS NOT NULL AND a.pnu = (SELECT pnu FROM complexes WHERE id = :complex_id)")
             params["complex_id"] = flt.complex_id
@@ -236,6 +245,7 @@ def _auction(r) -> Auction:
         closed_at=r["closed_at"],
         schedule=tuple(r["schedule"] or ()),
         results=tuple(r["results"] or ()),
+        region_code=r["region_code"],
         recent_trade=(
             RecentTrade(
                 price=r["recent_trade_price"],

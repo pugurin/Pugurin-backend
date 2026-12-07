@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, FastAPI
 
 from app.adapters.email import EmailSender
+from app.adapters.gemini import ChatModel
 from app.adapters.oauth import OAuthProvider, SocialUnlinker
 from app.core import access_log, log_retention
 from app.core.config import Settings
@@ -23,6 +24,7 @@ from app.repositories.ports import (
 )
 from app.repositories.types import SocialProvider
 from app.routers import (
+    agent,
     analysis,
     auctions,
     auth,
@@ -77,6 +79,7 @@ def create_app(
     leisure_source: PlaceCounter | None = None,
     leisure_finder: PlaceFinder | None = None,
     email_sender: EmailSender | None = None,
+    chat_model: ChatModel | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     # 접속 기록(IP·요청 경로)은 최대 14일만 남긴다(개인정보처리방침)
@@ -98,6 +101,7 @@ def create_app(
         leisure_finder=leisure_finder,
         school_search=school_search,
         email_sender=email_sender,
+        chat_model=chat_model,
     )
 
     @asynccontextmanager
@@ -152,6 +156,7 @@ def create_app(
         interests,
         notifications,
         transit,
+        agent,
         auth,
         users,
     ):

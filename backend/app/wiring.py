@@ -7,6 +7,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.adapters.email import EmailSender, GmailSmtpSender
+from app.adapters.gemini import ChatModel, GeminiChatModel
 from app.adapters.kakao import KakaoGeocoder
 from app.adapters.oauth import GoogleOAuth, KakaoOAuth, KakaoUnlink, NaverOAuth, OAuthProvider, SocialUnlinker
 from app.adapters.odsay import OdsayClient
@@ -41,6 +42,14 @@ from app.repositories.postgres.market import PostgresMarketRepository
 from app.repositories.postgres.notifications import PostgresNotificationRepository
 from app.repositories.postgres.redevelopments import PostgresRedevelopmentRepository
 from app.repositories.types import SocialProvider
+from app.services.agent_service import AgentService
+from app.services.agent_store import (
+    MemoryChatQuota,
+    MemoryConversationStore,
+    QuotaLimits,
+    RedisChatQuota,
+    RedisConversationStore,
+)
 from app.services.analysis_service import AnalysisService
 from app.services.auction_service import AuctionService
 from app.services.auth_service import AuthService
@@ -85,12 +94,14 @@ class Container:
     transit_service: TransitService
     leisure_service: LeisureService
     auth_service: AuthService
+    agent_service: AgentService
     oauth_providers: Mapping[SocialProvider, OAuthProvider] = field(default_factory=dict)
     social_unlinkers: Mapping[SocialProvider, SocialUnlinker] = field(default_factory=dict)
     address_search: AddressSearch | None = None
     db_engine: AsyncEngine | None = None
     redis: Redis | None = None
     transit_source: TransitSource | None = None
+    chat_model: ChatModel | None = None
     market_repo: MarketRepository | None = None
     # /leisure/places 전용 기기별 한도(카카오 호출 보호)
     leisure_limiter: RateLimiter = field(default_factory=MemoryRateLimiter)
@@ -116,9 +127,10 @@ class Container:
             await close()
         for provider in (*self.oauth_providers.values(), *self.social_unlinkers.values()):
             await provider.aclose()
-        close = getattr(self.transit_source, "aclose", None)
-        if close is not None:
-            await close()
+        for source in (self.transit_source, self.chat_model):
+            close = getattr(source, "aclose", None)
+            if close is not None:
+                await close()
         if self.db_engine is not None:
             await self.db_engine.dispose()
         if self.redis is not None:
@@ -196,6 +208,7 @@ def build_container(
     leisure_source: PlaceCounter | None = None,
     leisure_finder: PlaceFinder | None = None,
     email_sender: EmailSender | None = None,
+    chat_model: ChatModel | None = None,
 ) -> Container:
     as_of = latest_etl_time(clock())
     # 발송 계정이 설정돼 있을 때만 메일 기능을 켠다(테스트는 가짜 발송기를 넘긴다)
@@ -203,6 +216,13 @@ def build_container(
         email_sender = None
     elif email_sender is None:
         email_sender = GmailSmtpSender(settings.smtp_user, settings.smtp_password)
+    if chat_model is None and settings.gemini_api_key:
+        chat_model = GeminiChatModel(
+            settings.gemini_api_key,
+            settings.gemini_model,
+            max_output_tokens=settings.agent_max_output_tokens,
+            thinking_level=settings.agent_thinking_level,
+        )
     if transit_source is None and settings.odsay_api_key:
         transit_source = OdsayClient(settings.odsay_api_key)
     db_engine = make_engine(settings.database_url) if settings.database_url else None
@@ -250,6 +270,28 @@ def build_container(
     auction_repo = PostgresAuctionRepository(db_engine) if db_engine else None
     complex_service = ComplexService(market_repo)
     auction_service = AuctionService(auction_repo, clock)
+    # 채팅 기록·한도는 Redis에 둔다(여러 인스턴스). Redis가 없으면(로컬) 메모리
+    limits = QuotaLimits(
+        per_minute=settings.agent_per_minute,
+        per_day=settings.agent_per_day,
+        ip_per_minute=settings.agent_ip_per_minute,
+        ip_per_day=settings.agent_ip_per_day,
+        global_per_day=settings.agent_global_per_day,
+    )
+    if redis is not None:
+        agent_store, agent_quota = RedisConversationStore(redis), RedisChatQuota(redis, limits, clock)
+    else:
+        agent_store, agent_quota = MemoryConversationStore(), MemoryChatQuota(limits, clock)
+    agent_service = AgentService(
+        chat_model,
+        agent_store,
+        agent_quota,
+        market_repo,
+        auction_service,
+        clock,
+        max_tool_rounds=settings.agent_max_tool_rounds,
+        timeout_seconds=settings.agent_timeout_seconds,
+    )
     return Container(
         settings=settings,
         map_service=MapService(market_repo, settings),
@@ -295,6 +337,8 @@ def build_container(
         leisure_service=LeisureService(leisure_source, clock, finder=leisure_finder),
         transit_source=transit_source,
         auth_service=auth_service,
+        agent_service=agent_service,
+        chat_model=chat_model,
         oauth_providers=oauth_providers,
         social_unlinkers=social_unlinkers,
         address_search=address_search,

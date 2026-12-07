@@ -5,6 +5,7 @@
 - 토지는 아직 받지 않는다.
 """
 
+import asyncio
 import logging
 import math
 import re
@@ -64,7 +65,8 @@ class ComplexSort(StrEnum):
 
 
 _SORTS = [s.value for s in ComplexSort]
-SEARCH_MARGIN_M = 2000  # 지역 경계 밖 역·학교·병원도 보려고 지역 범위를 이만큼 넓혀 찾는다
+SEARCH_MARGIN_M = 2000  # 지역 경계 밖 역·학교·병원도 보려고 지역 범위를 이만큼 넓혀 찾는다(조건 거리가 더 길면 그만큼)
+STATION_WAIT_SECONDS = 3.0  # 역 목록을 이보다 오래 기다리지 않고 역 조건을 뺀다(채팅 전체 25초 제한 안에서)
 STATIONS_NOT_READY = "지하철역 정보를 지금 불러올 수 없어 역 거리 조건은 빼고 찾았어요"
 FACILITIES_NOT_READY = "학교·병원 정보가 아직 없어 학교·병원 거리 조건은 빼고 찾았어요"
 ZONE_NOT_READY = "학구도(통학구역) 정보가 아직 없어 배정 초등학교 조건은 빼고 찾았어요"
@@ -445,6 +447,8 @@ class AgentTools:
         self._auctions = auctions
         self._places = places
         self._stations = stations
+        self._station_wait = STATION_WAIT_SECONDS
+        self.not_applied: list[str] = []  # 이번 요청에서 빼고 찾은 조건 안내(대체 글에도 붙인다)
         self._conv = conversation
         self._today = today
         self.recommendations: list[dict[str, Any]] = []
@@ -571,6 +575,7 @@ class AgentTools:
         body: dict[str, Any] = {"total": len(rows), "complexes": items}
         if extra.not_applied:
             body["not_applied"] = extra.not_applied
+            self.not_applied += [n for n in extra.not_applied if n not in self.not_applied]
         return body
 
     async def _complex_extras(self, rows: list[ComplexMarkerRow], box: BBox, args: dict) -> "_Extras":
@@ -628,7 +633,8 @@ class AgentTools:
                     rows = _attach_nearest(rows, extra, "nearest_elementary", points, elementary_m)
                     extra.applied["elementary_within_m"] = elementary_m
                 if hospital_m:
-                    hospitals = await places.hospitals_in(wide, (HospitalTier.general,), limit=500)
+                    around = _widen(box, max(SEARCH_MARGIN_M, hospital_m))
+                    hospitals = await places.hospitals_in(around, (HospitalTier.general,), limit=500)
                     points = [h for h in hospitals if h.lat is not None and h.lng is not None]
                     rows = _attach_nearest(rows, extra, "nearest_general_hospital", points, hospital_m)
                     extra.applied["general_hospital_within_m"] = hospital_m
@@ -641,7 +647,10 @@ class AgentTools:
         if self._stations is None:
             return None
         try:
-            return await self._stations.all_stations()
+            return await asyncio.wait_for(self._stations.all_stations(), self._station_wait)
+        except TimeoutError:
+            logger.warning("AI 도우미 역 목록이 %.0f초 안에 오지 않아 역 조건을 뺐습니다", self._station_wait)
+            return None
         except SourceUnavailable as e:
             logger.warning("AI 도우미 역 목록 실패: %s", e)
             return None
@@ -662,7 +671,7 @@ class AgentTools:
             extra.not_applied.append(ZONE_NOT_READY)
             return rows
         schools = [
-            s for s in await places.search_schools(name, 5, today=self._today) if s.level == SchoolLevel.elementary
+            s for s in await places.search_schools(name, 20, today=self._today) if s.level == SchoolLevel.elementary
         ]
         zone = await places.school_zone(schools[0].id) if schools else None
         if zone is None:

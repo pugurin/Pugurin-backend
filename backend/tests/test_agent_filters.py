@@ -354,3 +354,97 @@ def test_system_prompt_has_today_and_filter_hints():
     assert FIXED_NOW.date().isoformat() in seen[0]
     for hint in ("build_year_min", "station_within_m", "assigned_elementary", "not_applied"):
         assert hint in seen[0]
+
+
+# ── 리뷰 반영 ──
+
+
+def test_far_hospital_limit_looks_beyond_the_default_margin():
+    probe = tools()
+    found = run(probe)["complexes"]
+    east = max((card(probe, x["complex_id"]) for x in found), key=lambda c: c["lng"])
+    box = probe._conv.areas[next(iter(probe._conv.areas))]["bbox"]
+    # 지역 범위 밖 2km(기본 여유)보다 먼 곳: 경도 0.025도 ≈ 2.3km(부산 위도)
+    far_lng = box[2] + 0.025
+    assert distance_m(east["lat"], east["lng"], east["lat"], far_lng) <= 5000
+    places = FakePlaces(hospitals=[hospital("h1", "먼병원", east["lat"], far_lng)])
+    t = tools(places=places)
+    near = run(t, general_hospital_within_m=5000)["complexes"]
+    assert east["complex_id"] in [x["complex_id"] for x in near]
+
+
+def test_slow_station_list_is_skipped_not_a_timeout_for_the_whole_chat():
+    class Slow:
+        async def all_stations(self):
+            await asyncio.sleep(10)
+            return []
+
+    t = tools(stations=Slow())
+    t._station_wait = 0.05
+    body = run(t, station_within_m=500)
+    assert body["complexes"]
+    assert any("역" in note for note in body["not_applied"])
+
+
+def test_school_zone_lookup_finds_elementary_even_behind_other_schools():
+    probe = tools()
+    first = run(probe)["complexes"][0]
+    c = card(probe, first["complex_id"])
+    others = [school(f"m{i}", f"가짜중학교{i}", c["lat"], c["lng"], level=SchoolLevel.middle) for i in range(6)]
+    places = FakePlaces(
+        schools=[*others, school("e1", "가짜초등학교", c["lat"], c["lng"])],
+        zones={"e1": square(c["lat"], c["lng"])},
+    )
+    t = tools(places=places)
+    run(t, assigned_elementary="가짜")
+    assert t.conditions.assigned_elementary == "가짜초등학교"
+
+
+def test_fallback_reply_keeps_the_not_applied_notice():
+    def search(_):
+        return call("search_complexes", area="해운대", station_within_m=500)
+
+    def recommend(messages):
+        found = last_result(messages)["complexes"]
+        # 2곳이라고 썼지만 카드는 1개 → 대체 글로 바뀐다
+        return call(
+            "recommend",
+            items=[{"kind": "complex", "id": found[0]["complex_id"], "reason": "역"}],
+            reply="2곳을 골랐어요.",
+        )
+
+    with client_with(ScriptedModel(search, recommend)) as c:
+        body = chat(c, "해운대 역세권").json()["data"]
+    assert "1개" in body["reply"]
+    assert "역 거리 조건은 빼고" in body["reply"]
+
+
+def test_kakao_station_failure_is_cached_briefly_and_concurrent_calls_share_one_fetch():
+    calls = 0
+
+    def failing(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(500)
+
+    async def no_sleep(_):
+        return None
+
+    kakao = KakaoGeocoder(
+        "k",
+        http=httpx.AsyncClient(transport=httpx.MockTransport(failing)),
+        base_url="https://kakao.test",
+        sleep=no_sleep,
+        retries=0,
+    )
+
+    async def go():
+        results = await asyncio.gather(kakao.all_stations(), kakao.all_stations(), return_exceptions=True)
+        first_calls = calls
+        again = await asyncio.gather(kakao.all_stations(), return_exceptions=True)
+        return results, again, first_calls
+
+    results, again, first_calls = asyncio.run(go())
+    assert all(isinstance(r, Exception) for r in [*results, *again])
+    assert first_calls == 2  # 동시 요청 둘이 받기 한 번(첫 칸 + 재시도 1회)을 같이 기다렸다
+    assert calls == first_calls  # 실패는 잠깐 기억해 바로 다시 묻지 않는다

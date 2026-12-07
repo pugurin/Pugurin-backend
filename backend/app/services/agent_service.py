@@ -229,9 +229,13 @@ class AgentService:
         if tools.recommended and not needs_more_info and not reply_count_matches(text, len(recommendations)):
             text = ""
         if tools.recommended and tools.dropped and not recommendations and not needs_more_info:
-            text = FALLBACK_NONE_PICKED  # 검색 결과는 있었는데 고른 게 모두 빠졌다
+            text = ""
+            fallback = FALLBACK_NONE_PICKED  # 검색 결과는 있었는데 고른 게 모두 빠졌다
+        else:
+            fallback = FALLBACK_FOUND.format(count=len(recommendations)) if recommendations else FALLBACK_EMPTY
         if not text:
-            text = FALLBACK_FOUND.format(count=len(recommendations)) if recommendations else FALLBACK_EMPTY
+            # 모델 글을 버렸으면 '역 거리 조건은 빼고 찾았어요' 같은 안내도 같이 사라지므로 붙여 준다
+            text = clean_text(" ".join([fallback, *tools.not_applied]), MAX_REPLY)
         return AgentAnswer(
             conversation_id=conversation.id,
             reply=text,

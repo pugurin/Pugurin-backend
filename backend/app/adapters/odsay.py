@@ -6,6 +6,7 @@
 """
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 
@@ -29,6 +30,60 @@ _SUBWAY_COLORS = (
     ("동해", "#0054A6"),
     ("김해", "#8652A1"),
 )
+
+
+# 부산 환승 운임(#83). ODsay `payment`는 탄 것마다 더한 값이라, 확실한 경우에만 다시 계산한다.
+# 근거: 부산김해경전철 운임표(2025-09-22 수정) "환승: 무료, 총운임: 이용수단 중 가장 높은 운임",
+# 앞 수단 하차 후 30분 안 2회까지(총 3회), 2025-09-19 부산·김해·양산 광역환승운임(어른 500원) 폐지.
+# 교통카드 어른 요금: 시내버스 1,550원(2023-10-06), 도시철도·경전철 1구간 1,600원·2구간 1,800원(2024-05-03)
+BUSAN_BUS_FARE = 1550
+BUSAN_RAIL_FARE = (1600, 1800)  # 1구간, 2구간
+METRO_ZONE1_M = 10_000  # 도시철도 1구간: 출발역에서 10km까지
+REGULAR_BUS_TYPES = {1}  # ODsay 버스 종류 1(일반)만. 급행·좌석·마을버스 등은 요금이 달라 ODsay 값을 그대로 쓴다
+_METRO = re.compile(r"부산\s*[1-4]호선")
+# 부산김해경전철 2구간: 외곽1구역(가야대~인제대) ↔ 외곽2구역(대저~사상). 나머지는 1구간
+_GIMHAE_OUTER1 = {"가야대", "장신대", "연지공원", "박물관", "수로왕릉", "봉황", "부원", "김해시청", "인제대"}
+_GIMHAE_OUTER2 = {"대저", "등구", "덕두", "공항", "서부산유통지구", "괘법르네시떼", "사상"}
+
+
+def _station(v) -> str:
+    name = _text(v) or ""
+    return name[:-1] if name.endswith("역") else name
+
+
+def busan_transfer_fare(subpaths: list[dict]) -> int | None:
+    """부산 시내버스(일반)·도시철도 1~4호선·부산김해경전철만 2~3번 타는 경로의 요금(가장 높은 운임). 모르면 None."""
+    rides = [sp for sp in subpaths if _int(sp.get("trafficType")) != 3]
+    if not 2 <= len(rides) <= 3:
+        return None
+    fares: list[int] = []
+    metro_m = 0
+    metro_trips = 0
+    prev_metro = False
+    for sp in rides:
+        kind = _int(sp.get("trafficType"))
+        lane = sp.get("lane")
+        lane = (lane[0] if lane else {}) if isinstance(lane, list) else (lane if isinstance(lane, dict) else {})
+        is_metro = False
+        if kind == 2:
+            if _int(lane.get("type")) not in REGULAR_BUS_TYPES:
+                return None
+            fares.append(BUSAN_BUS_FARE)
+        elif kind == 1 and "김해" in str(lane.get("name") or ""):
+            ends = {_station(sp.get("startName")), _station(sp.get("endName"))}
+            fares.append(BUSAN_RAIL_FARE[bool(ends & _GIMHAE_OUTER1) and bool(ends & _GIMHAE_OUTER2)])
+        elif kind == 1 and _METRO.search(str(lane.get("name") or "")):
+            is_metro = True
+            metro_trips += not prev_metro  # 역 안에서 갈아탄 연속 구간은 한 번 탄 것
+            metro_m += _int(sp.get("distance")) or 0
+        else:
+            return None  # 동해선·열차·시외버스 등
+        prev_metro = is_metro
+    if metro_trips > 1:
+        return None  # 도시철도에서 내렸다 다시 타면 환승 할인이 없다
+    if metro_trips:
+        fares.append(BUSAN_RAIL_FARE[metro_m > METRO_ZONE1_M])
+    return max(fares)
 
 
 class OdsayError(Exception):
@@ -144,10 +199,16 @@ def _route(path: dict) -> Route | None:
     else:
         rides = (bus or 0) + (subway or 0)
     fare = _int(info.get("payment"))
+    if fare is None:
+        fare = _int(info.get("totalPayment"))
+    # ODsay가 환승 할인 없이 더한 요금이면 부산 환승 운임으로 낮춘다(더 비싸게는 바꾸지 않는다)
+    transfer_fare = busan_transfer_fare([s for s in path.get("subPath") or [] if isinstance(s, dict)])
+    if transfer_fare is not None and (fare is None or transfer_fare < fare):
+        fare = transfer_fare
     return Route(
         total_minutes=total,
         transfer_count=max(rides - 1, 0),
-        fare=fare if fare is not None else _int(info.get("totalPayment")),
+        fare=fare,
         walk_minutes=sum(leg.minutes for leg in legs if leg.mode == "walk"),
         distance_m=_int(info.get("totalDistance")) or sum(leg.distance_m for leg in legs),
         legs=legs,

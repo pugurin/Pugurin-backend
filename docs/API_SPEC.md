@@ -909,7 +909,7 @@
 |---|---|---|
 | `total_minutes` | `info.totalTime` | |
 | `transfer_count` | `info.busTransitCount + info.subwayTransitCount - 1` | 0 미만이면 0. 도시간 경로는 `transitCount - 1` |
-| `fare` | `info.payment` | 없으면 `totalPayment`, 그것도 없으면 `null` |
+| `fare` | `info.payment` | 없으면 `totalPayment`, 그것도 없으면 `null`. 부산 시내버스(일반)·도시철도 1~4호선·부산김해경전철만 2~3번 타는 경로는 부산 환승 운임(이용수단 중 가장 높은 운임: 버스 1,550원, 도시철도·경전철 1구간 1,600원·2구간 1,800원)으로 낮춘다. 그 밖의 경로는 ODsay 값 그대로(#83) |
 | `walk_minutes` | `subPath[]` 중 `trafficType=3`의 `sectionTime` 합 | |
 | `distance_m` | `info.totalDistance` | 미터, 반올림 |
 | `legs[].mode` | `trafficType` | 1 `subway`, 2 `bus`, 3 `walk`, 그 밖(열차·고속/시외버스·항공) `etc` |

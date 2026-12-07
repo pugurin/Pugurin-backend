@@ -5,28 +5,36 @@
 - 토지는 아직 받지 않는다.
 """
 
+import asyncio
 import logging
 import math
 import re
-from dataclasses import dataclass
-from datetime import date
-from typing import Any
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import StrEnum
+from typing import Any, Protocol
 from uuid import UUID
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.adapters.gemini import ToolSpec
 from app.core.errors import AppError
-from app.core.geo import BBox, m2_to_pyeong
-from app.repositories.ports import MarketRepository
+from app.core.geo import BBox, distance_m, m2_to_pyeong
+from app.repositories.ports import MarketRepository, SourceUnavailable
 from app.repositories.types import (
     AuctionFilter,
     AuctionGroup,
     AuctionSort,
     ComplexMarkerRow,
     DealType,
+    Hospital,
+    HospitalTier,
     PropertyType,
     Range,
+    School,
+    SchoolLevel,
+    SchoolZone,
+    StationHit,
     TransactionFilter,
 )
 from app.services.agent_store import Conversation
@@ -45,6 +53,49 @@ BUSAN_PREFIX = "26"
 LAND_NOT_READY = "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"
 
 _HOME_TYPES = ["apartment", "officetel", "villa"]
+
+
+class ComplexSort(StrEnum):
+    recent = "recent"
+    price_asc = "price_asc"
+    price_desc = "price_desc"
+    newest_build = "newest_build"
+    households_desc = "households_desc"
+    station_near = "station_near"
+
+
+_SORTS = [s.value for s in ComplexSort]
+SEARCH_MARGIN_M = 2000  # 지역 경계 밖 역·학교·병원도 보려고 지역 범위를 이만큼 넓혀 찾는다(조건 거리가 더 길면 그만큼)
+STATION_WAIT_SECONDS = 3.0  # 역 목록을 이보다 오래 기다리지 않고 역 조건을 뺀다(채팅 전체 25초 제한 안에서)
+STATIONS_NOT_READY = "지하철역 정보를 지금 불러올 수 없어 역 거리 조건은 빼고 찾았어요"
+FACILITIES_NOT_READY = "학교·병원 정보가 아직 없어 학교·병원 거리 조건은 빼고 찾았어요"
+ZONE_NOT_READY = "학구도(통학구역) 정보가 아직 없어 배정 초등학교 조건은 빼고 찾았어요"
+
+
+class AgentPlaces(Protocol):
+    """학교·병원·학구도(PostgresFacilityRepository가 맞춘다)."""
+
+    async def data_as_of(self) -> datetime | None: ...
+
+    async def school_zone_info(self) -> Any: ...
+
+    async def schools_in(
+        self, bbox: BBox, levels: tuple[SchoolLevel, ...], *, today: date, limit: int
+    ) -> list[School]: ...
+
+    async def search_schools(self, query: str, limit: int, *, today: date) -> list[School]: ...
+
+    async def school_zone(self, school_id: str) -> SchoolZone | None: ...
+
+    async def hospitals_in(self, bbox: BBox, tiers: tuple[HospitalTier, ...], *, limit: int) -> list[Hospital]: ...
+
+
+class StationList(Protocol):
+    async def all_stations(self) -> list[StationHit]:
+        """부산 지하철역 전체(노선마다 한 건). 원천이 안 되면 SourceUnavailable."""
+        ...
+
+
 _AUCTION_GROUPS = ["apartment", "officetel", "villa", "other"]
 
 
@@ -116,6 +167,34 @@ TOOL_SPECS: list[ToolSpec] = [
                 **_range_props("monthly_rent", "월세(원)"),
                 **_range_props("exclusive_area_pyeong", "전용 평형"),
                 "period_months": {"type": "integer", "description": "최근 몇 개월 거래(1~36, 기본 12)"},
+                "build_year_min": {
+                    "type": "integer",
+                    "description": "준공연도 최소. '신축'은 보통 최근 5년, '10년 이내'는 올해-10",
+                },
+                "build_year_max": {"type": "integer", "description": "준공연도 최대('구축', '재건축 연한' 등)"},
+                "household_min": {"type": "integer", "description": "세대수 최소. '대단지'는 보통 1000"},
+                "station_within_m": {
+                    "type": "integer",
+                    "description": "가장 가까운 지하철역까지 직선거리 최대(m, 100~2000). '역세권'은 보통 500",
+                },
+                "elementary_within_m": {
+                    "type": "integer",
+                    "description": "가장 가까운 초등학교까지 직선거리 최대(m, 100~2000). '초품아'는 보통 400",
+                },
+                "assigned_elementary": {
+                    "type": "string",
+                    "description": "이 초등학교 통학구역(학구도) 안 단지만. 학교 이름(예: '해운대초')",
+                },
+                "general_hospital_within_m": {
+                    "type": "integer",
+                    "description": "가장 가까운 종합병원까지 직선거리 최대(m, 300~5000)",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": _SORTS,
+                    "description": "recent 최근 거래순(기본), price_asc 싼 순, price_desc 비싼 순, newest_build 새 아파트순, "
+                    "households_desc 세대수 많은 순, station_near 역 가까운 순",
+                },
                 "limit": {"type": "integer", "description": "최대 개수(1~20, 기본 10)"},
             },
             "required": ["area"],
@@ -262,18 +341,114 @@ class AppliedConditions:
     monthly_rent_max: int | None = None
     exclusive_area_pyeong_min: float | None = None
     exclusive_area_pyeong_max: float | None = None
+    build_year_min: int | None = None
+    build_year_max: int | None = None
+    household_min: int | None = None
+    station_within_m: int | None = None
+    elementary_within_m: int | None = None
+    assigned_elementary: str | None = None  # 실제로 찾은 학교 이름
+    general_hospital_within_m: int | None = None
+    sort: str | None = None
 
 
 def _won(value: float | None) -> int | None:
     return round(value) if value is not None else None
 
 
+def _opt_int(args: dict, name: str, low: int, high: int) -> int | None:
+    value = _num(args, name)
+    return None if value is None else max(low, min(int(value), high))
+
+
+@dataclass
+class _Extras:
+    sort: str
+    keep: set[str] = field(default_factory=set)
+    applied: dict[str, Any] = field(default_factory=dict)
+    not_applied: list[str] = field(default_factory=list)
+    near: dict[str, dict[str, Any]] = field(default_factory=dict)  # complex_id → {"nearest_station": {...}, ...}
+
+
+def _widen(box: BBox, meters: int) -> BBox:
+    dlat = meters / 111_000
+    dlng = meters / (111_000 * math.cos(math.radians((box.min_lat + box.max_lat) / 2)))
+    return BBox(box.min_lng - dlng, box.min_lat - dlat, box.max_lng + dlng, box.max_lat + dlat)
+
+
+def _attach_nearest(rows, extra: _Extras, key: str, points, within: int | None):
+    """단지마다 가장 가까운 곳(이름·거리)을 붙이고, within이 있으면 그 안인 단지만 남긴다."""
+    kept = []
+    for r in rows:
+        best = min(
+            ((distance_m(r.complex.lat, r.complex.lng, p.lat, p.lng), p.name) for p in points),
+            default=None,
+        )
+        if best is not None:
+            extra.near.setdefault(str(r.complex.id), {})[key] = {"name": best[1], "distance_m": best[0]}
+        if within is None or (best is not None and best[0] <= within):
+            kept.append(r)
+    return kept
+
+
+def _sorted(rows: list[ComplexMarkerRow], extra: _Extras, deal_type: DealType, sort: str) -> list[ComplexMarkerRow]:
+    def price(r: ComplexMarkerRow) -> int:
+        tx = r.latest
+        value = tx.price if deal_type == DealType.sale else tx.deposit
+        return value if value is not None else 0
+
+    if sort == "price_asc":
+        return sorted(rows, key=price)
+    if sort == "price_desc":
+        return sorted(rows, key=price, reverse=True)
+    if sort == "newest_build":
+        return sorted(rows, key=lambda r: r.complex.build_year or 0, reverse=True)
+    if sort == "households_desc":
+        return sorted(rows, key=lambda r: r.complex.household_count or 0, reverse=True)
+    if sort == "station_near":
+        far = 10**9
+        return sorted(
+            rows, key=lambda r: extra.near.get(str(r.complex.id), {}).get("nearest_station", {}).get("distance_m", far)
+        )
+    return rows
+
+
+def _in_ring(ring: list, lat: float, lng: float) -> bool:
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1], strict=False):
+        if (y1 > lat) != (y2 > lat) and lng < (x2 - x1) * (lat - y1) / (y2 - y1) + x1:
+            inside = not inside
+    return inside
+
+
+def _in_geometry(geometry: dict, lat: float, lng: float) -> bool:
+    """GeoJSON Polygon·MultiPolygon 안인지(구멍 제외). 좌표는 [경도, 위도]."""
+    polygons = [geometry["coordinates"]] if geometry.get("type") == "Polygon" else geometry.get("coordinates", [])
+    for rings in polygons:
+        if rings and _in_ring([tuple(p[:2]) for p in rings[0]], lat, lng):
+            if not any(_in_ring([tuple(p[:2]) for p in hole], lat, lng) for hole in rings[1:]):
+                return True
+    return False
+
+
 class AgentTools:
     """요청 하나 동안 쓰는 도구 묶음. 찾은 지역·카드는 대화(conversation)에 적어 다음 요청에서도 쓴다."""
 
-    def __init__(self, repo: MarketRepository, auctions: AuctionService, conversation: Conversation, today: date):
+    def __init__(
+        self,
+        repo: MarketRepository,
+        auctions: AuctionService,
+        conversation: Conversation,
+        today: date,
+        *,
+        places: AgentPlaces | None = None,
+        stations: StationList | None = None,
+    ):
         self._repo = repo
         self._auctions = auctions
+        self._places = places
+        self._stations = stations
+        self._station_wait = STATION_WAIT_SECONDS
+        self.not_applied: list[str] = []  # 이번 요청에서 빼고 찾은 조건 안내(대체 글에도 붙인다)
         self._conv = conversation
         self._today = today
         self.recommendations: list[dict[str, Any]] = []
@@ -354,12 +529,12 @@ class AgentTools:
         if flt.property_type == PropertyType.land:
             return {"error": LAND_NOT_READY}
         limit = _int(args, "limit", 10, 1, MAX_RESULTS)
-        rows = [
-            r
-            for r in await self._repo.complex_markers(BBox(*area["bbox"]), flt)
-            if r.complex.region_code.startswith(code)
-        ]
+        box = BBox(*area["bbox"])
+        rows = [r for r in await self._repo.complex_markers(box, flt) if r.complex.region_code.startswith(code)]
         rows.sort(key=lambda r: (r.latest.contract_date, r.transaction_count), reverse=True)
+        extra = await self._complex_extras(rows, box, args)
+        rows = [r for r in rows if str(r.complex.id) in extra.keep]
+        rows = _sorted(rows, extra, flt.deal_type, extra.sort)
         self.conditions = AppliedConditions(
             region=area["name"],
             property_type=flt.property_type.value,
@@ -372,6 +547,7 @@ class AgentTools:
             monthly_rent_max=_won(flt.rent.max),
             exclusive_area_pyeong_min=flt.exclusive_area_pyeong.min,
             exclusive_area_pyeong_max=flt.exclusive_area_pyeong.max,
+            **extra.applied,
         )
         self._complex_conditions = True
         items = []
@@ -391,9 +567,118 @@ class AgentTools:
                     "floor": latest["floor"],
                     "contract_date": latest["contract_date"],
                     "transaction_count": row.transaction_count,
+                    "build_year": row.complex.build_year,
+                    "household_count": row.complex.household_count,
+                    **extra.near.get(card["complex_id"], {}),
                 }
             )
-        return {"total": len(rows), "complexes": items}
+        body: dict[str, Any] = {"total": len(rows), "complexes": items}
+        if extra.not_applied:
+            body["not_applied"] = extra.not_applied
+            self.not_applied += [n for n in extra.not_applied if n not in self.not_applied]
+        return body
+
+    async def _complex_extras(self, rows: list[ComplexMarkerRow], box: BBox, args: dict) -> "_Extras":
+        """단지 정보(준공연도·세대수)와 주변(역·초등학교·학구도·종합병원) 조건을 적용한다.
+
+        주변 정보는 조건이나 정렬에 쓸 때만 불러온다. 원천이 없으면 그 조건은 빼고 not_applied에 적는다(모델이 사용자에게 말한다).
+        """
+        year_min = _opt_int(args, "build_year_min", 1950, 2100)
+        year_max = _opt_int(args, "build_year_max", 1950, 2100)
+        households = _opt_int(args, "household_min", 1, 100_000)
+        station_m = _opt_int(args, "station_within_m", 100, 2000)
+        elementary_m = _opt_int(args, "elementary_within_m", 100, 2000)
+        hospital_m = _opt_int(args, "general_hospital_within_m", 300, 5000)
+        school_name = str(args.get("assigned_elementary") or "").strip()
+        sort = _enum(ComplexSort, args, "sort", ComplexSort.recent).value
+        extra = _Extras(sort=sort)
+        extra.applied = {"build_year_min": year_min, "build_year_max": year_max, "household_min": households}
+        extra.applied["sort"] = None if sort == "recent" else sort
+
+        def basic(r: ComplexMarkerRow) -> bool:
+            c = r.complex
+            if (year_min or year_max) and c.build_year is None:
+                return False
+            if year_min and c.build_year < year_min:  # type: ignore[operator]
+                return False
+            if year_max and c.build_year > year_max:  # type: ignore[operator]
+                return False
+            return not (households and (c.household_count or 0) < households)
+
+        rows = [r for r in rows if basic(r)]
+        wide = _widen(box, SEARCH_MARGIN_M)
+
+        if station_m or sort == "station_near":
+            stations = await self._station_points()
+            if stations is None:
+                extra.not_applied.append(STATIONS_NOT_READY)
+                if sort == "station_near":
+                    extra.sort = "recent"
+                    extra.applied["sort"] = None
+            else:
+                stations = [s for s in stations if wide.contains(s.lat, s.lng)]
+                rows = _attach_nearest(rows, extra, "nearest_station", stations, station_m)
+                extra.applied["station_within_m"] = station_m
+
+        if elementary_m or hospital_m or school_name:
+            ready = await self._places_ready()
+            if not ready:
+                extra.not_applied.append(FACILITIES_NOT_READY)
+            else:
+                places = self._places
+                assert places is not None
+                if elementary_m:
+                    schools = await places.schools_in(wide, (SchoolLevel.elementary,), today=self._today, limit=500)
+                    points = [s for s in schools if s.lat is not None and s.lng is not None]
+                    rows = _attach_nearest(rows, extra, "nearest_elementary", points, elementary_m)
+                    extra.applied["elementary_within_m"] = elementary_m
+                if hospital_m:
+                    around = _widen(box, max(SEARCH_MARGIN_M, hospital_m))
+                    hospitals = await places.hospitals_in(around, (HospitalTier.general,), limit=500)
+                    points = [h for h in hospitals if h.lat is not None and h.lng is not None]
+                    rows = _attach_nearest(rows, extra, "nearest_general_hospital", points, hospital_m)
+                    extra.applied["general_hospital_within_m"] = hospital_m
+                if school_name:
+                    rows = await self._in_school_zone(rows, extra, school_name)
+        extra.keep = {str(r.complex.id) for r in rows}
+        return extra
+
+    async def _station_points(self) -> list[StationHit] | None:
+        if self._stations is None:
+            return None
+        try:
+            return await asyncio.wait_for(self._stations.all_stations(), self._station_wait)
+        except TimeoutError:
+            logger.warning("AI 도우미 역 목록이 %.0f초 안에 오지 않아 역 조건을 뺐습니다", self._station_wait)
+            return None
+        except SourceUnavailable as e:
+            logger.warning("AI 도우미 역 목록 실패: %s", e)
+            return None
+
+    async def _places_ready(self) -> bool:
+        if self._places is None:
+            return False
+        try:
+            return await self._places.data_as_of() is not None
+        except (SQLAlchemyError, OSError) as e:
+            logger.warning("AI 도우미 학교·병원 정보 실패: %s", type(e).__name__)
+            return False
+
+    async def _in_school_zone(self, rows: list[ComplexMarkerRow], extra: "_Extras", name: str):
+        places = self._places
+        assert places is not None
+        if await places.school_zone_info() is None:
+            extra.not_applied.append(ZONE_NOT_READY)
+            return rows
+        schools = [
+            s for s in await places.search_schools(name, 20, today=self._today) if s.level == SchoolLevel.elementary
+        ]
+        zone = await places.school_zone(schools[0].id) if schools else None
+        if zone is None:
+            extra.not_applied.append(f"'{name}' 초등학교의 통학구역을 찾지 못해 배정 조건은 빼고 찾았어요")
+            return rows
+        extra.applied["assigned_elementary"] = schools[0].name
+        return [r for r in rows if _in_geometry(zone.geometry, r.complex.lat, r.complex.lng)]
 
     def _picked(self, pick: Any) -> str:
         """지난 답의 순번(1부터) → found 키."""

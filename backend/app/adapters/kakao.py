@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ BUSAN_RECT = "128.75,34.85,129.35,35.4"  # 부산 범위(경도,위도,경도,�
 STATION_CACHE_SIZE = 1000  # 역 이름은 거의 안 바뀌어 검색어별 결과를 메모리에 둔다
 # 역 검색은 글자를 칠 때마다 불린다. 카카오가 느리면 기다리지 않고 역 결과만 뺀다(재시도도 하지 않는다)
 STATION_TIMEOUT_SECONDS = 3.0
+ALL_STATIONS_TTL_SECONDS = 24 * 3600  # 부산 지하철역 전체 목록(AI 도우미 역세권 조건). 하루에 한 번만 새로 받는다
+ALL_STATIONS_RETRY_SECONDS = 5 * 60  # 받지 못했으면 이 동안은 다시 묻지 않는다(질문마다 카카오를 두드리지 않게)
+ALL_STATIONS_MAX_DEPTH = 4  # 카카오는 한 검색에 45개까지만 줘서, 넘으면 범위를 4칸으로 나눠 다시 묻는다
 # 키워드 검색은 한 번에 15개, 최대 3쪽(45개)까지만 준다
 KEYWORD_PAGE_SIZE = 15
 KEYWORD_MAX_PAGES = 3
@@ -125,6 +129,10 @@ class KakaoGeocoder:
         self._url = f"{base_url.rstrip('/')}/v2/local/search/address.json"
         self._keyword_url = f"{base_url.rstrip('/')}/v2/local/search/keyword.json"
         self._image_url = f"{base_url.rstrip('/')}/v2/search/image"
+        self._category_url = f"{base_url.rstrip('/')}/v2/local/search/category.json"
+        self._all_stations: tuple[float, list[StationHit]] | None = None
+        self._stations_task: asyncio.Task[list[StationHit]] | None = None
+        self._stations_failed_until = 0.0
         self._stations: OrderedDict[str, list[StationHit]] = OrderedDict()
         self._retries = retries
         self._backoff = backoff_seconds
@@ -175,6 +183,63 @@ class KakaoGeocoder:
                 self._stations.popitem(last=False)
         self._stations.move_to_end(key)
         return self._stations[key][:limit]
+
+    async def all_stations(self) -> list[StationHit]:
+        """부산 안 지하철역 전체(카카오 카테고리 검색 SW8). 노선마다 한 건이다. 하루 동안 메모리에 둔다.
+
+        동시에 불러도 한 번만 받고(같은 작업을 기다린다), 실패하면 5분 동안은 다시 묻지 않고 바로 SourceUnavailable.
+        부른 쪽이 기다리다 그만둬도(시간 제한) 받기는 계속해서 다음 요청이 쓴다.
+        """
+        now = time.monotonic()
+        if self._all_stations is not None and self._all_stations[0] > now:
+            return self._all_stations[1]
+        if self._stations_failed_until > now:
+            raise SourceUnavailable("카카오 역 목록을 최근에 받지 못했습니다")
+        if self._stations_task is None or self._stations_task.done():
+            self._stations_task = asyncio.create_task(self._load_all_stations())
+        return await asyncio.shield(self._stations_task)
+
+    async def _load_all_stations(self) -> list[StationHit]:
+        rect = tuple(float(v) for v in BUSAN_RECT.split(","))
+        found: dict[str, StationHit] = {}
+        try:
+            await self._stations_in(rect, found, 0)  # type: ignore[arg-type]
+        except SourceUnavailable:
+            self._stations_failed_until = time.monotonic() + ALL_STATIONS_RETRY_SECONDS
+            raise
+        stations = sorted(found.values(), key=lambda h: h.station_id)
+        self._all_stations = (time.monotonic() + ALL_STATIONS_TTL_SECONDS, stations)
+        return stations
+
+    async def _stations_in(self, rect: tuple[float, float, float, float], found: dict[str, StationHit], depth: int):
+        docs: list[dict] = []
+        for page in range(1, KEYWORD_MAX_PAGES + 1):
+            params = {
+                "category_group_code": SUBWAY_CATEGORY,
+                "rect": ",".join(f"{v:.6f}" for v in rect),
+                "size": KEYWORD_PAGE_SIZE,
+                "page": page,
+            }
+            body = await self._get_json(
+                self._category_url, params, retries=KEYWORD_RETRIES, timeout=KEYWORD_TIMEOUT_SECONDS, strict=True
+            )
+            meta = body.get("meta") or {}
+            if (
+                int(meta.get("total_count") or 0) > int(meta.get("pageable_count") or 0)
+                and depth < ALL_STATIONS_MAX_DEPTH
+            ):
+                # 다 받을 수 없는 범위라 4칸으로 나눈다(받은 것은 버리고 칸마다 새로 받는다)
+                x0, y0, x1, y1 = rect
+                xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+                for part in ((x0, y0, xm, ym), (xm, y0, x1, ym), (x0, ym, xm, y1), (xm, ym, x1, y1)):
+                    await self._stations_in(part, found, depth + 1)
+                return
+            docs += body.get("documents", [])
+            if meta.get("is_end", True):
+                break
+        for hit in map(_station, docs):
+            if hit:
+                found[hit.station_id] = hit
 
     async def count_places(self, query: str, category: str, lat: float, lng: float, radius_m: int) -> PlaceCount:
         """좌표 반경 안에서 키워드로 찾은 장소 중 분류(category_name)에 category가 든 곳의 수.

@@ -17,7 +17,14 @@ from app.core.dates import Clock
 from app.core.errors import AppError, ErrorCode, source_unavailable
 from app.repositories.ports import MarketRepository, SourceUnavailable
 from app.services.agent_store import ChatQuota, Conversation, ConversationBusy, ConversationStore, QuotaTicket, Scope
-from app.services.agent_tools import MAX_REPLY, TOOL_SPECS, AgentTools, AppliedConditions, clean_text
+from app.services.agent_tools import (
+    MAX_REPLY,
+    TOOL_SPECS,
+    AgentTools,
+    AppliedConditions,
+    clean_text,
+    reply_count_matches,
+)
 from app.services.auction_service import AuctionService
 
 logger = logging.getLogger("uvicorn.error")
@@ -27,7 +34,8 @@ MAX_CALLS_PER_ROUND = 4  # 한 라운드에 모델이 한꺼번에 부를 수 �
 TIMEOUT_SECONDS = 25.0
 MAX_USER_MESSAGES = 20
 UNAVAILABLE = "AI 도우미를 지금 쓸 수 없어요. 잠시 후 다시 시도해 주세요"
-FALLBACK_FOUND = "찾은 결과를 정리했어요. 아래 목록을 확인해 주세요."
+FALLBACK_FOUND = "찾은 결과 {count}개를 정리했어요. 아래 목록을 확인해 주세요."
+FALLBACK_NONE_PICKED = "검색은 했지만 조건에 맞게 추천할 곳을 찾지 못했어요. 조건을 조금 바꿔서 다시 물어봐 주세요."
 FALLBACK_EMPTY = "조건에 맞는 결과를 찾지 못했어요. 지역이나 예산을 바꿔서 다시 말씀해 주세요."
 BLOCKED = "이 질문에는 답할 수 없어요. 지역·집 종류·예산으로 다시 물어봐 주세요."
 BUSY = "앞 질문에 아직 답하는 중이에요. 답이 오면 다시 보내 주세요"
@@ -44,6 +52,7 @@ SYSTEM_PROMPT = """너는 '푸구린' 앱의 부산 부동산 실거래·경매 
 6. 부산 밖 지역은 데이터가 없다고 말한다. 토지 추천은 아직 준비 중이라 "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"라고 답한다.
 
 진행 순서(호출을 아껴 짧게): 사용자가 말한 지역 이름을 area에 그대로 넣어 search_complexes·search_auctions를 한 번에(필요하면 같이) 부르고 → recommend 한 번으로 최대 6개와 최종 답(reply)을 함께 확정한다. recommend를 부르면 대화가 끝나므로 따로 글로 답하지 않는다.
+recommend의 reply에서 개수를 말하면 items 개수와 꼭 맞춘다. recommend 결과에 dropped가 있으면 남은 개수(accepted)에 맞게 다시 답한다.
 금액은 원 단위 정수로 넘긴다(5억 = 500000000). '30평대'처럼 말하는 평형은 보통 공급 평형이라 전용 평형으로 바꿔 넣는다(전용 ≈ 공급 × 0.77).
 답에는 ID를 쓰지 않는다. 추천 목록은 앱이 카드로 따로 보여 준다.
 사용자가 지난 답의 추천("두 번째 거")을 가리키면 기록의 [추천한 목록: 1. … 2. …] 번호를 get_complex·recommend의 pick에 넣는다."""
@@ -178,8 +187,8 @@ class AgentService:
             ]
             messages.append(ChatMessage(role="user", results=tuple(results)))
             # recommend가 최종 답까지 줬으면 모델을 한 번 더 부르지 않는다(무료 등급 분당 한도 절약)
-            if tools.recommended and tools.reply:
-                text = tools.reply
+            if tools.recommended and (tools.reply or tools.final):
+                text = tools.reply or ""
                 break
         logger.info("AI 도우미 토큰 입력 %d 출력 %d (도구 반복 %d회)", tokens_in, tokens_out, rounds)
         if blocked:
@@ -197,8 +206,13 @@ class AgentService:
         recommendations = tools.recommendations
         needs_more_info = tools.needs_more_info and not recommendations
         text = clean_text(text or "", MAX_REPLY)
+        # 답 글은 실제로 나가는 카드 수와 맞아야 한다. 추천했는데 카드가 0개면 찾았다고 말하지 않는다
+        if tools.recommended and not needs_more_info and not reply_count_matches(text, len(recommendations)):
+            text = ""
+        if tools.recommended and tools.dropped and not recommendations and not needs_more_info:
+            text = FALLBACK_NONE_PICKED  # 검색 결과는 있었는데 고른 게 모두 빠졌다
         if not text:
-            text = FALLBACK_FOUND if recommendations else FALLBACK_EMPTY
+            text = FALLBACK_FOUND.format(count=len(recommendations)) if recommendations else FALLBACK_EMPTY
         return AgentAnswer(
             conversation_id=conversation.id,
             reply=text,

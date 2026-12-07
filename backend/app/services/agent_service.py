@@ -35,6 +35,7 @@ TIMEOUT_SECONDS = 25.0
 MAX_USER_MESSAGES = 20
 UNAVAILABLE = "AI 도우미를 지금 쓸 수 없어요. 잠시 후 다시 시도해 주세요"
 FALLBACK_FOUND = "찾은 결과 {count}개를 정리했어요. 아래 목록을 확인해 주세요."
+FALLBACK_NONE_PICKED = "검색은 했지만 조건에 맞게 추천할 곳을 찾지 못했어요. 조건을 조금 바꿔서 다시 물어봐 주세요."
 FALLBACK_EMPTY = "조건에 맞는 결과를 찾지 못했어요. 지역이나 예산을 바꿔서 다시 말씀해 주세요."
 BLOCKED = "이 질문에는 답할 수 없어요. 지역·집 종류·예산으로 다시 물어봐 주세요."
 BUSY = "앞 질문에 아직 답하는 중이에요. 답이 오면 다시 보내 주세요"
@@ -186,8 +187,8 @@ class AgentService:
             ]
             messages.append(ChatMessage(role="user", results=tuple(results)))
             # recommend가 최종 답까지 줬으면 모델을 한 번 더 부르지 않는다(무료 등급 분당 한도 절약)
-            if tools.recommended and tools.reply:
-                text = tools.reply
+            if tools.recommended and (tools.reply or tools.final):
+                text = tools.reply or ""
                 break
         logger.info("AI 도우미 토큰 입력 %d 출력 %d (도구 반복 %d회)", tokens_in, tokens_out, rounds)
         if blocked:
@@ -208,8 +209,8 @@ class AgentService:
         # 답 글은 실제로 나가는 카드 수와 맞아야 한다. 추천했는데 카드가 0개면 찾았다고 말하지 않는다
         if tools.recommended and not needs_more_info and not reply_count_matches(text, len(recommendations)):
             text = ""
-        if tools.recommended and tools.dropped and not recommendations:
-            text = ""
+        if tools.recommended and tools.dropped and not recommendations and not needs_more_info:
+            text = FALLBACK_NONE_PICKED  # 검색 결과는 있었는데 고른 게 모두 빠졌다
         if not text:
             text = FALLBACK_FOUND.format(count=len(recommendations)) if recommendations else FALLBACK_EMPTY
         return AgentAnswer(

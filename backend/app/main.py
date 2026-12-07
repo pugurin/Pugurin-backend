@@ -35,6 +35,7 @@ from app.routers import (
     health,
     interests,
     internal,
+    leisure,
     map,
     notifications,
     parcels,
@@ -46,6 +47,7 @@ from app.routers import (
     users,
 )
 from app.routers.deps import require_device_id
+from app.services.leisure_service import PlaceCounter, PlaceFinder
 from app.services.transit_service import TransitSource
 from app.wiring import build_container
 
@@ -74,6 +76,8 @@ def create_app(
     station_search: StationSearch | None = None,
     school_search: SchoolSearch | None = None,
     transit_source: TransitSource | None = None,
+    leisure_source: PlaceCounter | None = None,
+    leisure_finder: PlaceFinder | None = None,
     email_sender: EmailSender | None = None,
     chat_model: ChatModel | None = None,
 ) -> FastAPI:
@@ -93,6 +97,8 @@ def create_app(
         social_unlinkers,
         station_search=station_search,
         transit_source=transit_source,
+        leisure_source=leisure_source,
+        leisure_finder=leisure_finder,
         school_search=school_search,
         email_sender=email_sender,
         chat_model=chat_model,
@@ -145,6 +151,7 @@ def create_app(
         glossary,
         auctions,
         facilities,
+        leisure,
         redevelopments,
         interests,
         notifications,

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -19,6 +20,18 @@ BUSAN_RECT = "128.75,34.85,129.35,35.4"  # 부산 범위(경도,위도,경도,�
 STATION_CACHE_SIZE = 1000  # 역 이름은 거의 안 바뀌어 검색어별 결과를 메모리에 둔다
 # 역 검색은 글자를 칠 때마다 불린다. 카카오가 느리면 기다리지 않고 역 결과만 뺀다(재시도도 하지 않는다)
 STATION_TIMEOUT_SECONDS = 3.0
+# 키워드 검색은 한 번에 15개, 최대 3쪽(45개)까지만 준다
+KEYWORD_PAGE_SIZE = 15
+KEYWORD_MAX_PAGES = 3
+# 놀거리 검색 한 쪽의 시간 제한과 재시도. 서비스가 업종마다 전체 시간도 따로 자른다
+KEYWORD_TIMEOUT_SECONDS = 5.0
+KEYWORD_RETRIES = 1
+# 장소 사진은 카카오 이미지 검색(웹 문서·블로그 사진) 첫 장. 늦으면 사진 없이 보여 준다
+IMAGE_TIMEOUT_SECONDS = 3.0
+# 이미지 검색 썸네일은 130×130이라 큰 카드엔 흐리다. 같은 카카오 CDN의 가로 656 크기로 바꿔 준다(2026-12-01 확인).
+# 원본(image_url)은 대부분 네이버 블로그라 다른 사이트에서 부르면 403이어서 쓰지 않는다
+_THUMB_SIZE = re.compile(r"/argon/\d+x\d+_\d+_c/")
+LARGE_SIZE = "/argon/656x0_80_wr/"
 
 
 @dataclass(frozen=True)
@@ -28,6 +41,38 @@ class GeoResult:
     b_code: str | None  # 법정동 코드 10자리
     pnu: str | None  # 지번까지 맞았을 때만
     precise: bool  # True: 지번 단위, False: 법정동 중심점
+
+
+@dataclass(frozen=True)
+class PlaceCount:
+    count: int
+    capped: bool  # 카카오가 45개까지만 줘서 실제로는 더 있을 수 있다
+
+
+@dataclass(frozen=True)
+class Place:
+    id: str
+    name: str
+    category_name: str  # 예: "가정,생활 > 여가시설 > 노래방"
+    address: str  # 도로명 주소가 있으면 도로명, 없으면 지번
+    phone: str | None
+    lat: float
+    lng: float
+    place_url: str | None  # 카카오맵 장소 페이지
+    distance_m: int | None  # 검색 중심에서 거리
+
+
+@dataclass(frozen=True)
+class PlaceList:
+    places: list[Place]
+    capped: bool  # 카카오가 45개까지만 줘서 실제로는 더 있을 수 있다
+
+
+@dataclass(frozen=True)
+class PlaceImage:
+    url: str  # 큰 사진(가로 656, 카카오 CDN). 크기를 못 바꾸는 주소면 썸네일과 같다
+    thumbnail_url: str  # 130×130 썸네일. 큰 사진을 못 부를 때 대신 쓴다
+    source_url: str | None  # 사진이 실린 문서(블로그 등)
 
 
 class Geocoder(Protocol):
@@ -79,6 +124,7 @@ class KakaoGeocoder:
         self._http = http or httpx.AsyncClient(timeout=15)
         self._url = f"{base_url.rstrip('/')}/v2/local/search/address.json"
         self._keyword_url = f"{base_url.rstrip('/')}/v2/local/search/keyword.json"
+        self._image_url = f"{base_url.rstrip('/')}/v2/search/image"
         self._stations: OrderedDict[str, list[StationHit]] = OrderedDict()
         self._retries = retries
         self._backoff = backoff_seconds
@@ -130,12 +176,66 @@ class KakaoGeocoder:
         self._stations.move_to_end(key)
         return self._stations[key][:limit]
 
+    async def count_places(self, query: str, category: str, lat: float, lng: float, radius_m: int) -> PlaceCount:
+        """좌표 반경 안에서 키워드로 찾은 장소 중 분류(category_name)에 category가 든 곳의 수.
+
+        키워드만으로 세면 다른 업종이 섞인다(예: "노래방"에 유흥주점·펜션). 그래서 분류로 한 번 더 거른다.
+        """
+        found = await self._places(query, category, {"x": f"{lng:.6f}", "y": f"{lat:.6f}", "radius": radius_m})
+        return PlaceCount(len(found.places), capped=found.capped)
+
+    async def places_in_rect(
+        self, query: str, category: str, rect: tuple[float, float, float, float], center: tuple[float, float]
+    ) -> PlaceList:
+        """사각 범위(경도,위도,경도,위도) 안에서 키워드로 찾고 분류로 거른 장소. center(위도,경도)에서 가까운 순."""
+        lat, lng = center
+        params = {"rect": ",".join(f"{v:.6f}" for v in rect), "x": f"{lng:.6f}", "y": f"{lat:.6f}"}
+        return await self._places(query, category, params)
+
+    async def place_image(self, query: str) -> PlaceImage | None:
+        """검색어(가게 이름 + 동네)로 카카오 이미지 검색 첫 사진. 없거나 카카오가 4xx면 None."""
+        body = await self._get_json(
+            self._image_url,
+            {"query": query, "sort": "accuracy", "size": 1},
+            retries=0,
+            timeout=IMAGE_TIMEOUT_SECONDS,
+            strict=True,
+        )
+        for doc in body.get("documents", []):
+            thumb = doc.get("thumbnail_url") or ""
+            if thumb.startswith("https://"):
+                return PlaceImage(_THUMB_SIZE.sub(LARGE_SIZE, thumb, count=1), thumb, doc.get("doc_url") or None)
+        return None
+
+    async def _places(self, query: str, category: str, where: dict) -> PlaceList:
+        found: dict[str, Place] = {}
+        for page in range(1, KEYWORD_MAX_PAGES + 1):
+            params = {**where, "query": query, "sort": "distance", "size": KEYWORD_PAGE_SIZE, "page": page}
+            body = await self._get_json(
+                self._keyword_url, params, retries=KEYWORD_RETRIES, timeout=KEYWORD_TIMEOUT_SECONDS, strict=True
+            )
+            for doc in body.get("documents", []):
+                if _in_category(doc, category) and (p := _place(doc)) and p.id not in found:
+                    found[p.id] = p
+            meta = body.get("meta") or {}
+            more = int(meta.get("total_count") or 0) > int(meta.get("pageable_count") or 0)
+            if meta.get("is_end", True):
+                return PlaceList(list(found.values()), capped=more)
+        return PlaceList(list(found.values()), capped=True)
+
     async def _search(self, query: str) -> list[dict]:
         return await self._get(self._url, {"query": query})
 
     async def _get(
         self, url: str, params: dict, *, retries: int | None = None, timeout: float | None = None
     ) -> list[dict]:
+        return (await self._get_json(url, params, retries=retries, timeout=timeout)).get("documents", [])
+
+    async def _get_json(
+        self, url: str, params: dict, *, retries: int | None = None, timeout: float | None = None, strict: bool = False
+    ) -> dict:
+        """strict: 4xx·JSON이 아닌 응답을 SourceUnavailable로 올린다(빈 결과로 캐시되지 않게).
+        아니면 4xx는 빈 결과({})다(주소·역 검색의 예전 동작)."""
         last: Exception | None = None
         retries = self._retries if retries is None else retries
         extra = {} if timeout is None else {"timeout": timeout}
@@ -156,15 +256,45 @@ class KakaoGeocoder:
                 if code >= 500:
                     last = SourceUnavailable(f"카카오 서버 오류(HTTP {code})")
                 elif code >= 400:
-                    return []
+                    if strict:
+                        raise SourceUnavailable(f"카카오 요청 거부(HTTP {code})")
+                    return {}
                 else:
-                    return response.json().get("documents", [])
+                    try:
+                        return response.json()
+                    except ValueError as e:
+                        raise SourceUnavailable("카카오 응답이 JSON이 아님") from e
             if attempt < retries:
                 await self._sleep(self._backoff * 2**attempt)
         raise SourceUnavailable(f"카카오 호출 실패: {last}") from last
 
     async def aclose(self) -> None:
         await self._http.aclose()
+
+
+def _in_category(doc: dict, category: str) -> bool:
+    """분류 예: "가정,생활 > 여가시설 > 게임방,PC방". 단계 중 하나에 category가 들어 있으면 맞다."""
+    parts = [p.strip() for p in (doc.get("category_name") or "").split(">")]
+    return any(category in p for p in parts[1:])
+
+
+def _place(doc: dict) -> Place | None:
+    try:
+        lng, lat = float(doc["x"]), float(doc["y"])
+    except (KeyError, ValueError):
+        return None
+    distance = str(doc.get("distance") or "")
+    return Place(
+        id=str(doc.get("id", "")),
+        name=doc.get("place_name") or "",
+        category_name=doc.get("category_name") or "",
+        address=doc.get("road_address_name") or doc.get("address_name") or "",
+        phone=doc.get("phone") or None,
+        lat=lat,
+        lng=lng,
+        place_url=doc.get("place_url") or None,
+        distance_m=int(distance) if distance.isdigit() else None,
+    )
 
 
 def _station(doc: dict) -> StationHit | None:

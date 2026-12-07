@@ -384,3 +384,78 @@ def test_api_without_key_says_source_unavailable():
     with client(None) as c:
         r = c.get(f"{API}/transit/routes", params=PARAMS)
     assert (r.status_code, r.json()["data"]["unavailable_reason"]) == (200, "source_unavailable")
+
+
+# ---- 부산 환승 운임(#83): 30분 안 2회까지 환승 무료, 이용수단 중 가장 높은 운임 ----
+
+
+def ride_bus(no: str, bus_type: int | None = 1) -> dict:
+    lane = {"busNo": no} if bus_type is None else {"busNo": no, "type": bus_type}
+    return {"trafficType": 2, "sectionTime": 15, "distance": 4000, "stationCount": 8,
+            "startName": "가", "endName": "나", "lane": [lane]}  # fmt: skip
+
+
+def ride_rail(name: str, start: str, end: str, distance: int) -> dict:
+    return {"trafficType": 1, "sectionTime": 20, "distance": distance, "stationCount": 8,
+            "startName": start, "endName": end, "lane": [{"name": name}]}  # fmt: skip
+
+
+def path_of(payment: int, *rides: dict) -> dict:
+    sub = []
+    for r in rides:
+        sub += [walk(2, 100), r]
+    return {
+        "pathType": 3,
+        "info": {"totalTime": 60, "payment": payment, "totalDistance": 20000},
+        "subPath": sub + [walk(3, 200)],
+    }
+
+
+def fare_of(path: dict) -> int | None:
+    return parse_routes(search_response(path))[0].fare
+
+
+def test_bus_light_rail_bus_pays_only_the_highest_fare():
+    # 사진 속 경로: 버스 → 부산김해경전철(사상~대저, 1구간) → 버스. ODsay는 3,250원으로 더해서 준다
+    path = path_of(3250, ride_bus("126"), ride_rail("부산김해경전철", "사상", "대저", 6000), ride_bus("1004-1"))
+    assert fare_of(path) == 1600
+
+
+def test_metro_zone_and_light_rail_zone():
+    assert fare_of(path_of(3150, ride_bus("31"), ride_rail("부산 2호선", "센텀시티", "서면", 9800))) == 1600
+    assert (
+        fare_of(path_of(3350, ride_bus("31"), ride_rail("부산 1호선", "노포", "서면", 12500))) == 1800
+    )  # 10km 초과 2구간
+    # 경전철 2구간: 김해 쪽 끝(가야대~인제대) ↔ 부산 쪽 끝(대저~사상)
+    assert fare_of(path_of(3350, ride_bus("31"), ride_rail("부산김해경전철", "가야대역", "사상역", 20000))) == 1800
+    # 도시철도 안에서 갈아탄 두 구간은 한 번 탄 것으로, 거리를 합쳐 구간을 정한다
+    two_lines = path_of(
+        3350, ride_rail("부산 1호선", "부산", "서면", 6000), ride_rail("부산 2호선", "서면", "센텀시티", 7000)
+    )
+    assert fare_of(two_lines) == 1800
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        path_of(
+            3650, ride_bus("1003", 15), ride_rail("부산 2호선", "센텀시티", "서면", 9800)
+        ),  # 급행 등 일반이 아닌 버스
+        path_of(3150, ride_bus("31", None), ride_rail("부산 2호선", "센텀시티", "서면", 9800)),  # 버스 종류를 모름
+        path_of(3000, ride_bus("31"), ride_rail("동해선", "부전", "센텀", 8000)),  # 동해선
+        path_of(6200, ride_bus("1"), ride_bus("2"), ride_bus("3"), ride_bus("4")),  # 4번 승차(3번째 환승은 할인 없음)
+        path_of(
+            4750,
+            ride_rail("부산 2호선", "서면", "센텀시티", 5000),
+            ride_bus("31"),
+            ride_rail("부산 2호선", "센텀시티", "해운대", 3000),
+        ),  # 도시철도 재승차
+    ],
+)
+def test_uncertain_routes_keep_the_odsay_fare(path):
+    assert fare_of(path) == path["info"]["payment"]
+
+
+def test_no_transfer_and_never_more_than_odsay():
+    assert fare_of(path_of(1550, ride_bus("31"))) == 1550  # 환승이 없으면 그대로
+    assert fare_of(path_of(1500, ride_bus("31"), ride_bus("40"))) == 1500  # 계산값(1,550)이 더 비싸면 ODsay 값

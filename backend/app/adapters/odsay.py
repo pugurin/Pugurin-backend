@@ -39,7 +39,11 @@ _SUBWAY_COLORS = (
 BUSAN_BUS_FARE = 1550
 BUSAN_RAIL_FARE = (1600, 1800)  # 1구간, 2구간
 METRO_ZONE1_M = 10_000  # 도시철도 1구간: 출발역에서 10km까지
-REGULAR_BUS_TYPES = {1}  # ODsay 버스 종류 1(일반)만. 급행·좌석·마을버스 등은 요금이 달라 ODsay 값을 그대로 쓴다
+REGULAR_BUS_TYPES = {1}  # ODsay 버스 종류 1(일반)
+VILLAGE_BUS_TYPES = {3}  # ODsay 버스 종류 3(마을버스)
+# 노선번호로도 구분한다(#85): 부산 일반 버스가 ODsay에서 1이 아닌 종류로 올 수 있다
+_REGULAR_BUS_NO = re.compile(r"\d{1,3}(-\d+)?")  # 189-1. 4자리(급행 1000번대 등)는 요금이 달라 모름으로 둔다
+_VILLAGE_BUS_NO = re.compile(r"[가-힣]+[구군]\s*\d.*")  # 강서구7-1·기장군3
 _METRO = re.compile(r"부산\s*[1-4]호선")
 # 부산김해경전철 2구간: 외곽1구역(가야대~인제대) ↔ 외곽2구역(대저~사상). 나머지는 1구간
 _GIMHAE_OUTER1 = {"가야대", "장신대", "연지공원", "박물관", "수로왕릉", "봉황", "부원", "김해시청", "인제대"}
@@ -51,8 +55,23 @@ def _station(v) -> str:
     return name[:-1] if name.endswith("역") else name
 
 
+def _bus_kind(lane: dict) -> str | None:
+    """regular(일반)·village(마을버스). 급행·좌석 등 요금이 다르거나 모르면 None."""
+    bus_type, no = _int(lane.get("type")), str(lane.get("busNo") or "").strip()
+    if bus_type in VILLAGE_BUS_TYPES or _VILLAGE_BUS_NO.fullmatch(no):
+        return "village"
+    if bus_type in REGULAR_BUS_TYPES or _REGULAR_BUS_NO.fullmatch(no):
+        return "regular"
+    return None
+
+
 def busan_transfer_fare(subpaths: list[dict]) -> int | None:
-    """부산 시내버스(일반)·도시철도 1~4호선·부산김해경전철만 2~3번 타는 경로의 요금(가장 높은 운임). 모르면 None."""
+    """부산 시내버스(일반)·마을버스·도시철도 1~4호선·부산김해경전철만 2~3번 타는 경로의 요금(가장 높은 운임).
+
+    모르면 None.
+
+    마을버스는 일반 버스보다 싸서 가장 높은 운임에 영향이 없다. 마을버스만 탔으면 요금을 몰라 None.
+    """
     rides = [sp for sp in subpaths if _int(sp.get("trafficType")) != 3]
     if not 2 <= len(rides) <= 3:
         return None
@@ -66,9 +85,11 @@ def busan_transfer_fare(subpaths: list[dict]) -> int | None:
         lane = (lane[0] if lane else {}) if isinstance(lane, list) else (lane if isinstance(lane, dict) else {})
         is_metro = False
         if kind == 2:
-            if _int(lane.get("type")) not in REGULAR_BUS_TYPES:
+            bus = _bus_kind(lane)
+            if bus is None:
                 return None
-            fares.append(BUSAN_BUS_FARE)
+            if bus == "regular":
+                fares.append(BUSAN_BUS_FARE)
         elif kind == 1 and "김해" in str(lane.get("name") or ""):
             ends = {_station(sp.get("startName")), _station(sp.get("endName"))}
             fares.append(BUSAN_RAIL_FARE[bool(ends & _GIMHAE_OUTER1) and bool(ends & _GIMHAE_OUTER2)])
@@ -83,7 +104,7 @@ def busan_transfer_fare(subpaths: list[dict]) -> int | None:
         return None  # 도시철도에서 내렸다 다시 타면 환승 할인이 없다
     if metro_trips:
         fares.append(BUSAN_RAIL_FARE[metro_m > METRO_ZONE1_M])
-    return max(fares)
+    return max(fares) if fares else None
 
 
 class OdsayError(Exception):

@@ -441,7 +441,9 @@ def test_metro_zone_and_light_rail_zone():
         path_of(
             3650, ride_bus("1003", 15), ride_rail("부산 2호선", "센텀시티", "서면", 9800)
         ),  # 급행 등 일반이 아닌 버스
-        path_of(3150, ride_bus("31", None), ride_rail("부산 2호선", "센텀시티", "서면", 9800)),  # 버스 종류를 모름
+        path_of(
+            3650, ride_bus("1001", None), ride_rail("부산 2호선", "센텀시티", "서면", 9800)
+        ),  # 종류 모름 + 급행 번호
         path_of(3000, ride_bus("31"), ride_rail("동해선", "부전", "센텀", 8000)),  # 동해선
         path_of(6200, ride_bus("1"), ride_bus("2"), ride_bus("3"), ride_bus("4")),  # 4번 승차(3번째 환승은 할인 없음)
         path_of(
@@ -459,3 +461,26 @@ def test_uncertain_routes_keep_the_odsay_fare(path):
 def test_no_transfer_and_never_more_than_odsay():
     assert fare_of(path_of(1550, ride_bus("31"))) == 1550  # 환승이 없으면 그대로
     assert fare_of(path_of(1500, ride_bus("31"), ride_bus("40"))) == 1500  # 계산값(1,550)이 더 비싸면 ODsay 값
+
+
+# ---- 마을버스·노선번호로 버스 구분(#85) ----
+
+
+def test_photo_route_with_village_bus_pays_metro_zone2():
+    # 사진 속 경로: 189-1 → 부산 3호선 연산~체육공원(11개 역, 10km 초과) → 마을버스 강서구7-1. ODsay는 3,280원
+    path = path_of(
+        3280,
+        ride_bus("189-1", 12),  # 일반 버스가 ODsay에서 1이 아닌 종류로 와도 번호로 알아본다
+        ride_rail("부산 3호선", "연산", "체육공원", 13500),
+        ride_bus("강서구7-1", 3),
+    )
+    assert fare_of(path) == 1800
+
+
+def test_village_bus_rides_free_with_a_known_fare():
+    assert fare_of(path_of(2750, ride_bus("해운대구2", None), ride_bus("31", None))) == 1550
+    assert fare_of(path_of(2800, ride_bus("기장군3", 3), ride_rail("부산 1호선", "노포", "범어사", 3000))) == 1600
+
+
+def test_only_village_buses_keep_the_odsay_fare():
+    assert fare_of(path_of(2400, ride_bus("강서구7-1", 3), ride_bus("강서구8", 3))) == 2400

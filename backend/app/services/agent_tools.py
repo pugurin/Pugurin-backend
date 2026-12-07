@@ -51,6 +51,20 @@ AUCTION_SCAN = 100  # 지역·가격은 DB에서 거르고, 법정동 코드가 
 MAX_REPLY = 600  # 사용자에게 보일 답 길이 상한
 BUSAN_PREFIX = "26"
 LAND_NOT_READY = "토지 추천은 아직 준비 중이에요. 지도에서 토지 거래를 직접 볼 수 있어요"
+# 법정동 이름이 아닌, 사람들이 흔히 쓰는 지역 이름 → 법정동(띄어쓰기를 뺀 이름으로 찾는다)
+AREA_ALIASES = {
+    "센텀": "해운대구 우동",
+    "센텀시티": "해운대구 우동",
+    "마린시티": "해운대구 우동",
+    "해운대해수욕장": "해운대구 우동",
+    "서면": "부산진구 부전동",
+    "광안리": "수영구 광안동",
+    "경성대": "남구 대연동",
+    "부산대": "금정구 장전동",
+    "송도": "서구 암남동",
+    "다대포": "사하구 다대동",
+    "오시리아": "기장군 기장읍 시랑리",
+}
 
 _HOME_TYPES = ["apartment", "officetel", "villa"]
 
@@ -496,20 +510,68 @@ class AgentTools:
         return {"found": True, "areas": [{"area_code": h.code, "name": h.name, "level": h.level} for h in hits]}
 
     async def _area(self, args: dict) -> tuple[str, dict]:
-        """지역 이름(area)을 바로 찾는다. 무료 등급 분당 한도를 아끼려고 find_area 호출을 따로 거치지 않는다."""
+        """지역 이름(area)을 바로 찾는다. 무료 등급 분당 한도를 아끼려고 find_area 호출을 따로 거치지 않는다.
+
+        사람들이 말하는 이름을 법정동으로 맞춘다(#81): 별칭(센텀·서면), 줄인 구·군 이름(기장 서부리),
+        읍·면만 말하면 그 읍·면 전체(정관 → 정관읍의 리 전부), 같은 동 이름이 여러 구에 있으면 되묻게 오류를 낸다.
+        """
         code = str(args.get("area_code") or "")
         if code in self._conv.areas:
             return code, self._conv.areas[code]
         name = str(args.get("area") or "").strip()
         if not name:
             raise ToolInputError("area에 지역 이름을 넣으세요(또는 find_area로 찾은 area_code)")
-        hits = [h for h in await self._repo.search_regions(name, 5) if h.code.startswith(BUSAN_PREFIX)]
+        query = await self._full_sigungu(AREA_ALIASES.get(name.replace(" ", ""), name))
+        hits = await self._busan_hits(query, 10)
         if not hits:
             raise ToolInputError("부산 밖이거나 모르는 지역이라 데이터가 없어요")
-        h = hits[0]
-        area = {"name": h.name, "level": h.level, "bbox": list(h.bbox)}
-        self._conv.areas[h.code] = area
-        return h.code, area
+        top = [h for h in hits if h.score == hits[0].score]
+        found = await self._eup(top, query)
+        if found is None:
+            if len(top) > 1 and all(h.level == "dong" for h in top) and len({h.code[:5] for h in top}) > 1:
+                raise ToolInputError(
+                    f"'{name}'은(는) 여러 곳에 있어요: {', '.join(h.name for h in top)}. "
+                    "어느 곳인지 사용자에게 묻거나 구·군 이름을 붙여 다시 찾으세요"
+                )
+            h = top[0]
+            found = h.code, {"name": h.name, "level": h.level, "bbox": list(h.bbox)}
+        self._conv.areas[found[0]] = found[1]
+        return found
+
+    async def _busan_hits(self, query: str, limit: int):
+        return [h for h in await self._repo.search_regions(query, limit) if h.code.startswith(BUSAN_PREFIX)]
+
+    async def _full_sigungu(self, query: str) -> str:
+        """'기장 서부리'·'해운대 송정동'처럼 구·군을 줄여 말했으면 '기장군 서부리'로 바꾼다."""
+        first, _, rest = query.partition(" ")
+        if not rest or first.endswith(("구", "군")):
+            return query
+        for suffix in ("구", "군"):
+            full = first + suffix
+            if any(h.level == "sigungu" and h.name == full for h in await self._busan_hits(full, 3)):
+                return f"{full} {rest}"
+        return query
+
+    async def _eup(self, top, query: str) -> tuple[str, dict] | None:
+        """맞은 것이 모두 한 읍·면의 리이고 리 이름은 말하지 않았으면, 그 읍·면 전체(코드 앞 8자리)."""
+        parts = [h.name.split() for h in top]
+        if not all(
+            h.level == "dong" and len(p) == 3 and p[1].endswith(("읍", "면")) for h, p in zip(top, parts, strict=True)
+        ):
+            return None
+        prefixes = {h.code[:8] for h in top}
+        said = query.replace(" ", "")
+        if len(prefixes) != 1 or any(p[2] in said for p in parts):
+            return None
+        prefix, (sigungu, eup, _) = prefixes.pop(), parts[0]
+        children = [h for h in await self._busan_hits(f"{sigungu} {eup}", 100) if h.code.startswith(prefix)] or top
+        bbox = [
+            min(h.bbox[0] for h in children),
+            min(h.bbox[1] for h in children),
+            max(h.bbox[2] for h in children),
+            max(h.bbox[3] for h in children),
+        ]
+        return prefix, {"name": f"{sigungu} {eup}", "level": "eup", "bbox": bbox}
 
     # ── 단지 ──
 

@@ -13,7 +13,7 @@ from app.core.dates import KST
 from app.core.geo import distance_m
 from app.repositories.types import StationHit
 from app.services.agent_store import Conversation
-from app.services.agent_tools import TOOL_SPECS, AgentTools
+from app.services.agent_tools import TOOL_SPECS, AgentTools, expand_place
 from app.services.transit_service import TransitResult, UnavailableReason
 from tests.conftest import FIXED_NOW
 from tests.fakes.app import create_app
@@ -156,6 +156,29 @@ def test_abbreviated_place_is_expanded_before_lookup():
     body = search(t, near_place="부산소마고", commute_minutes_max=30)
     assert "부산소프트웨어마이스터고" in finder.queries
     assert body["place"]["name"] == "부산소프트웨어마이스터고등학교"
+
+
+def test_school_short_names_are_expanded():
+    # '구포중으로 30분'처럼 학교를 줄여 말해도 정식 이름으로 찾는다
+    assert expand_place("구포중") == "구포중학교"
+    assert expand_place("덕천초") == "덕천초등학교"
+    assert expand_place("부산중앙고") == "부산중앙고등학교"
+    assert expand_place("구포여중") == "구포여자중학교"
+    assert expand_place("부산여고") == "부산여자고등학교"
+    # 이미 정식 이름이거나 다른 줄임말이면 그대로 둔다
+    assert expand_place("구포중학교") == "구포중학교"
+    assert expand_place("부산소마고") == "부산소프트웨어마이스터고"
+    assert expand_place("부산과고") == "부산과학고"
+    assert expand_place("해운대") == "해운대"
+    assert expand_place("중") == "중"
+
+
+def test_school_short_name_is_looked_up_by_full_name():
+    cards = probe_cards()
+    finder = FakePlaceSearch([place_near(cards[0])])
+    t = tools(finder, FakeTransit())
+    search(t, near_place="구포중", commute_minutes_max=30)
+    assert finder.queries[0] == "구포중학교"
 
 
 def test_unknown_place_asks_model_to_check_name():
@@ -330,6 +353,9 @@ def test_system_prompt_asks_deal_type_and_expands_abbreviations():
     assert "상관없" in SYSTEM_PROMPT  # '상관없다'면 매매로
     assert "줄임말" in SYSTEM_PROMPT
     assert "near_place" in SYSTEM_PROMPT
+    assert "구포중 → 구포중학교" in SYSTEM_PROMPT
+    # 방법을 말하지 않은 'N분'은 대중교통으로 본다(되묻지 않는다)
+    assert "방법을 말하지 않으면 transit" in SYSTEM_PROMPT
 
 
 # ── 카카오 장소 검색 ──

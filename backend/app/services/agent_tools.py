@@ -133,12 +133,26 @@ class CommuteRoutes(Protocol):
     ) -> TransitResult: ...
 
 
+# 학교 이름 끝 줄임: '구포중' → '구포중학교'. 긴 것부터 맞춘다('여중'을 '중'보다 먼저)
+SCHOOL_SUFFIXES = (
+    ("여중", "여자중학교"),
+    ("여고", "여자고등학교"),
+    ("초", "초등학교"),
+    ("중", "중학교"),
+    ("고", "고등학교"),
+)
+
+
 def expand_place(name: str) -> str:
-    """'부산소마고' → '부산소프트웨어마이스터고'. 긴 줄임말부터 맞춘다."""
+    """'부산소마고' → '부산소프트웨어마이스터고', '구포중' → '구포중학교'. 긴 줄임말부터 맞춘다."""
     text = name.replace(" ", "")
     for short in sorted(PLACE_ABBREVIATIONS, key=len, reverse=True):
         full = PLACE_ABBREVIATIONS[short]
         if text.endswith(short) and not text.endswith(full):
+            return text[: -len(short)] + full
+    for short, full in SCHOOL_SUFFIXES:
+        # 'OO중'처럼 앞에 이름이 있을 때만. '중' 한 글자나 이미 '학교'로 끝나면 그대로 둔다
+        if text.endswith(short) and len(text) > len(short) and not text.endswith("학교"):
             return text[: -len(short)] + full
     return text
 

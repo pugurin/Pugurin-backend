@@ -30,6 +30,9 @@ KEYWORD_MAX_PAGES = 3
 # 놀거리 검색 한 쪽의 시간 제한과 재시도. 서비스가 업종마다 전체 시간도 따로 자른다
 KEYWORD_TIMEOUT_SECONDS = 5.0
 KEYWORD_RETRIES = 1
+# 단지 주변 지하철역(카테고리 검색 SW8) 한 번에 받는 수. 환승역은 노선마다 한 건이라 넉넉히 받는다
+NEARBY_STATIONS_SIZE = 15
+_STATION_NAME = re.compile(r"^(.+?역)(?:\s|$)")  # "서면역 2호선" → "서면역"
 # 장소 사진은 카카오 이미지 검색(웹 문서·블로그 사진) 첫 장. 늦으면 사진 없이 보여 준다
 IMAGE_TIMEOUT_SECONDS = 3.0
 # 이미지 검색 썸네일은 130×130이라 큰 카드엔 흐리다. 같은 카카오 CDN의 가로 656 크기로 바꿔 준다(2026-12-01 확인).
@@ -77,6 +80,18 @@ class PlaceImage:
     url: str  # 큰 사진(가로 656, 카카오 CDN). 크기를 못 바꾸는 주소면 썸네일과 같다
     thumbnail_url: str  # 130×130 썸네일. 큰 사진을 못 부를 때 대신 쓴다
     source_url: str | None  # 사진이 실린 문서(블로그 등)
+
+
+@dataclass(frozen=True)
+class NearbyStation:
+    """좌표 주변 지하철역 한 건. 카카오는 환승역을 노선마다 따로 준다(예: "서면역 1호선", "서면역 2호선")."""
+
+    id: str  # 카카오 장소 ID
+    name: str  # 노선 꼬리를 뗀 역 이름(예: "서면역"). 환승역을 합치는 기준
+    line: str | None  # 분류 마지막 단계(예: "부산도시철도 2호선"). 없으면 None
+    lat: float
+    lng: float
+    distance_m: int | None  # 검색 중심에서 직선거리(카카오 distance)
 
 
 class Geocoder(Protocol):
@@ -257,6 +272,24 @@ class KakaoGeocoder:
         params = {"rect": ",".join(f"{v:.6f}" for v in rect), "x": f"{lng:.6f}", "y": f"{lat:.6f}"}
         return await self._places(query, category, params)
 
+    async def nearby_stations(self, lat: float, lng: float, radius_m: int) -> list[NearbyStation]:
+        """좌표 반경 안 지하철역(카카오 카테고리 검색 SW8), 가까운 순. 노선마다 한 건이다(환승역은 서비스가 합친다).
+
+        4xx·JSON이 아닌 응답은 빈 목록이 아니라 SourceUnavailable로 올린다(역이 없다고 캐시되지 않게).
+        """
+        params = {
+            "category_group_code": SUBWAY_CATEGORY,
+            "x": f"{lng:.6f}",
+            "y": f"{lat:.6f}",
+            "radius": radius_m,
+            "sort": "distance",
+            "size": NEARBY_STATIONS_SIZE,
+        }
+        body = await self._get_json(
+            self._category_url, params, retries=KEYWORD_RETRIES, timeout=KEYWORD_TIMEOUT_SECONDS, strict=True
+        )
+        return [s for s in map(_nearby_station, body.get("documents") or []) if s]
+
     async def place_image(self, query: str) -> PlaceImage | None:
         """검색어(가게 이름 + 동네)로 카카오 이미지 검색 첫 사진. 없거나 카카오가 4xx면 None."""
         body = await self._get_json(
@@ -375,3 +408,35 @@ def _station(doc: dict) -> StationHit | None:
     parts = [p.strip() for p in (doc.get("category_name") or "").split(">")]
     line = parts[2] if len(parts) > 2 and parts[2] else None
     return StationHit(str(doc.get("id", "")), doc.get("place_name", ""), line, address, lat, lng)
+
+
+def station_name(place_name: str) -> str:
+    """카카오 역 이름에서 노선 꼬리를 뗀다. "서면역 2호선" → "서면역". "역"으로 끝나는 첫 단어가 없으면 그대로."""
+    name = place_name.strip()
+    found = _STATION_NAME.match(name)
+    return found.group(1) if found else name
+
+
+def _nearby_station(doc: dict) -> NearbyStation | None:
+    """카테고리 검색 한 건 → 주변 역. 지하철역 분류가 아니거나 좌표가 없으면 버린다(부산 밖 역도 가까우면 준다)."""
+    if doc.get("category_group_code", SUBWAY_CATEGORY) != SUBWAY_CATEGORY:
+        return None
+    try:
+        lng, lat = float(doc["x"]), float(doc["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    name = station_name(doc.get("place_name") or "")
+    if not name:
+        return None
+    # 분류 예: "교통,수송 > 지하철,전철 > 부산도시철도 2호선". 노선 단계가 없으면 None
+    parts = [p.strip() for p in (doc.get("category_name") or "").split(">")]
+    line = parts[-1] if len(parts) > 2 and parts[-1] else None
+    distance = str(doc.get("distance") or "")
+    return NearbyStation(
+        id=str(doc.get("id", "")),
+        name=name,
+        line=line,
+        lat=lat,
+        lng=lng,
+        distance_m=int(distance) if distance.isdigit() else None,
+    )

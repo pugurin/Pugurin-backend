@@ -1082,8 +1082,10 @@
       "exclusive_area_pyeong_min": 23.0, "exclusive_area_pyeong_max": 31.0,
       "build_year_min": null, "build_year_max": null, "household_min": null,
       "station_within_m": null, "elementary_within_m": null, "assigned_elementary": null,
-      "general_hospital_within_m": null, "sort": null
-    }
+      "general_hospital_within_m": null, "sort": null,
+      "near_place": null, "commute_mode": null, "commute_minutes_max": null
+    },
+    "place": null
   },
   "meta": { "data_as_of": "2026-12-01T04:00:00+09:00", "reporting_lag_notice": true }
 }
@@ -1092,7 +1094,12 @@
 - 카드 내용은 백엔드 원본 데이터다. 모델에게서는 ID와 `reason` 한 줄만 받고, **이번 대화에서 도구가 실제로 돌려준 ID만** 넣는다(나머지는 버린다)
 - `reply`·`reason`은 모델이 쓴 글이라 ID(UUID 형태)는 지우고 `reply`는 600자, `reason`은 100자로 자른다. 다음 요청에 넘기는 대화 기록에도 추천은 번호와 이름만 적는다(ID는 서버에 두고 모델은 순번으로 다시 가리킨다)
 - `reply`가 개수를 말하면(예: "3곳을 찾았어요") `recommendations` 개수와 맞춘다. 모델이 검색 결과에 없거나 겹치거나 6개를 넘게 추천해 빠진 게 있으면 남은 개수로 다시 쓰게 하고(Gemini 1번 더), 그래도 개수가 다르면 "찾은 결과 N개를 정리했어요…"로 바꾼다. 카드가 0개면 찾았다고 말하지 않는다
-- `needs_more_info`: 지역이나 예산이 없어 되물었으면 `true`이고 `recommendations`는 빈 배열, `applied_conditions`는 `null`
+- 기준 장소(직장 등): "부산소마고에서 대중교통 30분" 같은 말이면 모델이 `near_place`(줄임말은 정식 이름으로 풀어서, 서버도 `소마고`→`소프트웨어마이스터고` 같은 흔한 줄임말을 한 번 더 푼다)·`commute_mode`(`transit`·`walk`)·`commute_minutes_max`로 찾는다. 장소는 카카오 키워드 검색(부산 범위)으로 찾고, 지역(`area`)을 말하지 않았으면 장소 주변(대중교통은 분당 400m, 최대 15km / 걷기는 분당 67m)에서 찾는다
+  - 걸리는 시간: 대중교통은 가까운 단지 **15곳까지만** ODsay(`/transit/routes`와 같은 24시간 캐시)로 묻고(요청 하나에 최대 30회), 걷기는 직선거리 ×1.3 ÷ 분당 67m로 어림한다. ODsay가 700m 안이라 경로를 안 주면 걷기로 센다. ODsay가 모두 안 되거나 호출 상한을 다 쓰면, 시간 조건이 없을 땐 가까운 순으로, 'N분 안'이면 걸어서 N분 안인 곳만 찾고 그렇다고 답한다. 이번 요청에서 'N분 안'으로 찾았으면 `recommend`는 그 장소까지 N분 안인 단지 카드만 받는다(시간 조건 없이 찾은 단지·다른 장소 기준 단지는 뺀다)
+  - 단지 카드에 `commute`(`place_name`·`place_lat`·`place_lng`·`mode`·`minutes`·`transfer_count`(걷기는 `null`))가 붙고, 응답의 `place`(`name`·`lat`·`lng`)에 이번 답의 기준 장소가 온다. 기준 장소가 없으면 둘 다 `null`. 시간 조건이 있으면 가까운(빠른) 순으로 정렬한다
+  - 지역 없이 장소만으로 찾으면 `applied_conditions.region`에는 장소 이름이 온다
+- 조건에 맞는 거래가 없으면 넓혀서 다시 찾는다: 기간 → 36개월, 그래도 없으면 가격(매매가·보증금·월세) 범위 위아래 30%, 그래도 없으면 역 거리 ×2(최대 2km). 넓혀 찾은 단지 카드는 `note`에 "이 조건 거래 없음 · 가격 범위를 30% 넓혀 찾았어요"처럼 적고, 모델이 그렇게 답한다. 넓혀도 없으면 처음 조건 그대로 "없음"이다. 앱에는 지금 나와 있는 매물(호가) 데이터가 없어서 '거래 없음'은 실거래 기준이다
+- `needs_more_info`: 지역(또는 기준 장소)·예산·거래 종류(매매·전세·월세) 중 빠진 게 있어 되물었으면 `true`이고 `recommendations`는 빈 배열, `applied_conditions`는 `null`
 - `applied_conditions`: 실제 검색에 쓴 조건(단지 검색이 있으면 그 조건, 경매만 찾았으면 경매 조건으로 `deal_type: null`, `property_type`은 경매 용도이거나 전부면 `null`). 검색을 안 했으면 `null`. 면적은 **전용 평**이다. 사용자가 말한 "30평대"(보통 공급 평형)는 모델이 전용(약 ×0.77)으로 바꿔 넣는다
 - 복잡한 조건(단지 검색만): 준공연도(`build_year_min/max`, "신축"은 최근 5년), 세대수(`household_min`, "대단지"는 1000), 가장 가까운 지하철역·초등학교·종합병원까지 직선거리(`station_within_m`·`elementary_within_m`·`general_hospital_within_m`, m), 초등학교 통학구역(학구도) 안(`assigned_elementary`, 실제로 찾은 학교 이름), 정렬(`sort`: `price_asc`·`price_desc`·`newest_build`·`households_desc`·`station_near`, 최근 거래순이면 `null`). 쓰지 않은 조건은 `null`
   - 역은 카카오 카테고리 검색(지하철역)으로 부산 전체를 하루 한 번 받아 메모리에 두고(동시 요청은 한 번만 받고, 실패하면 5분 동안 다시 묻지 않으며, 3초 안에 안 오면 역 조건을 뺀다), 학교·병원·학구도는 DB에서 읽는다. 원천이 없거나 준비 전이면 그 조건은 빼고 찾고(`applied_conditions`에서도 `null`), 모델이 그렇다고 답한다. 답 글이 대체 글로 바뀌어도 이 안내는 붙는다

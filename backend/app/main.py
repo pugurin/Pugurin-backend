@@ -47,7 +47,7 @@ from app.routers import (
     users,
 )
 from app.routers.deps import require_device_id
-from app.services.agent_tools import AgentPlaces, StationList
+from app.services.agent_tools import AgentPlaces, PlaceSearch, StationList
 from app.services.leisure_service import PlaceCounter, PlaceFinder
 from app.services.transit_service import TransitSource
 from app.wiring import build_container
@@ -83,6 +83,7 @@ def create_app(
     chat_model: ChatModel | None = None,
     agent_places: AgentPlaces | None = None,
     agent_stations: StationList | None = None,
+    agent_place_search: PlaceSearch | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     # 접속 기록(IP·요청 경로)은 최대 14일만 남긴다(개인정보처리방침)
@@ -107,6 +108,7 @@ def create_app(
         chat_model=chat_model,
         agent_places=agent_places,
         agent_stations=agent_stations,
+        agent_place_search=agent_place_search,
     )
 
     @asynccontextmanager

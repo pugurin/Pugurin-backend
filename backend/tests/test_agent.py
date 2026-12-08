@@ -321,8 +321,9 @@ def test_tool_specs_drop_find_area_and_search_by_area_name():
 
     specs = {s.name: s for s in TOOL_SPECS}
     assert "find_area" not in specs
-    for name in ("search_complexes", "search_auctions"):
-        assert specs[name].parameters["required"] == ["area"]
+    assert specs["search_auctions"].parameters["required"] == ["area"]
+    # 단지는 지역(area) 대신 기준 장소(near_place)로도 찾는다
+    assert "required" not in specs["search_complexes"].parameters
     assert "reply" in specs["recommend"].parameters["required"]
 
 

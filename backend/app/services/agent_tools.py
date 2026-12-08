@@ -9,7 +9,7 @@ import asyncio
 import logging
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from enum import StrEnum
 from typing import Any, Protocol
@@ -18,6 +18,8 @@ from uuid import UUID
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.adapters.gemini import ToolSpec
+from app.adapters.kakao import Place
+from app.adapters.molit.types import QuotaExceeded, SourceAuthError
 from app.core.errors import AppError
 from app.core.geo import BBox, distance_m, m2_to_pyeong
 from app.repositories.ports import MarketRepository, SourceUnavailable
@@ -40,6 +42,7 @@ from app.repositories.types import (
 from app.services.agent_store import Conversation
 from app.services.auction_service import AuctionService
 from app.services.interest_report import format_price
+from app.services.transit_service import TransitResult, UnavailableReason
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -84,6 +87,83 @@ STATION_WAIT_SECONDS = 3.0  # 역 목록을 이보다 오래 기다리지 않고
 STATIONS_NOT_READY = "지하철역 정보를 지금 불러올 수 없어 역 거리 조건은 빼고 찾았어요"
 FACILITIES_NOT_READY = "학교·병원 정보가 아직 없어 학교·병원 거리 조건은 빼고 찾았어요"
 ZONE_NOT_READY = "학구도(통학구역) 정보가 아직 없어 배정 초등학교 조건은 빼고 찾았어요"
+
+# ── 직장(기준 장소)에서 걸리는 시간 ──
+MAX_COMMUTE_CHECKS = 15  # 검색 한 번에 대중교통 시간을 물어보는 단지 수(가까운 순). ODsay 하루 한도·채팅 25초 제한
+COMMUTE_BUDGET = 30  # 요청 하나(조건을 넓혀 다시 찾는 것까지)에서 쓰는 ODsay 호출 상한
+COMMUTE_CONCURRENCY = 5
+COMMUTE_MINUTES = (5, 120)
+WALK_M_PER_MIN = 67  # 걷기 시속 약 4km
+WALK_DETOUR = 1.3  # 직선거리 → 실제 걷는 거리
+TRANSIT_M_PER_MIN = 400  # 대중교통 N분이면 직선으로 이 정도 안에서 후보를 고른다
+MAX_PLACE_RADIUS_M = 15_000
+DEFAULT_RADIUS_M = {"walk": 2_000, "transit": 8_000}  # 시간을 말하지 않았을 때
+# 장소 줄임말 → 카카오가 찾는 이름(모델이 풀지 못했을 때 서버가 한 번 더 푼다)
+PLACE_ABBREVIATIONS = {
+    "소마고": "소프트웨어마이스터고",
+    "마이스터고": "마이스터고등학교",
+    "과고": "과학고",
+    "외고": "외국어고",
+    "예고": "예술고",
+    "체고": "체육고",
+    "국제고": "국제고등학교",
+    "부경대": "부경대학교",
+    "부산대": "부산대학교",
+    "동아대": "동아대학교",
+    "해양대": "한국해양대학교",
+    "부산시청": "부산광역시청",
+}
+TRANSIT_NOT_READY = "대중교통 시간을 지금 확인할 수 없어 직선거리로 가까운 곳을 찾았어요"
+TRANSIT_NOT_READY_WALK = "대중교통 시간을 지금 확인할 수 없어 걸어서 {minutes}분 안인 곳만 찾았어요"
+PLACE_SEARCH_DOWN = "장소 검색을 지금 쓸 수 없어요. 지역 이름(area)으로 찾거나 사용자에게 동네를 물어보세요"
+# ── 조건에 맞는 거래가 없을 때 넓혀 찾기 ──
+RELAX_PERIOD_MONTHS = 36
+RELAX_PRICE_RATIO = 0.3
+NO_MATCH = "이 조건 거래 없음"
+
+
+class PlaceSearch(Protocol):
+    async def find_places(self, query: str, limit: int) -> list[Place]:
+        """부산 안 장소(학교·회사·역 등)를 이름으로 찾는다(카카오 키워드 검색)."""
+        ...
+
+
+class CommuteRoutes(Protocol):
+    async def routes(
+        self, from_lat: float, from_lng: float, to_lat: float, to_lng: float, limit: int, *, include_path: bool = False
+    ) -> TransitResult: ...
+
+
+# 학교 이름 끝 줄임: '구포중' → '구포중학교'. 긴 것부터 맞춘다('여중'을 '중'보다 먼저)
+SCHOOL_SUFFIXES = (
+    ("여중", "여자중학교"),
+    ("여고", "여자고등학교"),
+    ("초", "초등학교"),
+    ("중", "중학교"),
+    ("고", "고등학교"),
+)
+
+
+def expand_place(name: str) -> str:
+    """'부산소마고' → '부산소프트웨어마이스터고', '구포중' → '구포중학교'. 긴 줄임말부터 맞춘다."""
+    text = name.replace(" ", "")
+    for short in sorted(PLACE_ABBREVIATIONS, key=len, reverse=True):
+        full = PLACE_ABBREVIATIONS[short]
+        if text.endswith(short) and not text.endswith(full):
+            return text[: -len(short)] + full
+    for short, full in SCHOOL_SUFFIXES:
+        # 'OO중'처럼 앞에 이름이 있을 때만. '중' 한 글자나 이미 '학교'로 끝나면 그대로 둔다
+        if text.endswith(short) and len(text) > len(short) and not text.endswith("학교"):
+            return text[: -len(short)] + full
+    return text
+
+
+def walk_minutes(meters: float) -> int:
+    return max(1, math.ceil(meters * WALK_DETOUR / WALK_M_PER_MIN))
+
+
+def _box_around(lat: float, lng: float, meters: int) -> BBox:
+    return _widen(BBox(lng, lat, lng, lat), meters)
 
 
 class AgentPlaces(Protocol):
@@ -160,15 +240,31 @@ _PICK = {"type": "integer", "description": "지난 답에서 추천한 순번(1�
 TOOL_SPECS: list[ToolSpec] = [
     ToolSpec(
         "search_complexes",
-        "지역 안에서 조건에 맞는 최근 실거래가 있는 단지(아파트·오피스텔·연립다세대)를 최근 거래 순으로 찾는다. "
+        "지역(area)이나 기준 장소(near_place) 주변에서 조건에 맞는 최근 실거래가 있는 단지(아파트·오피스텔·연립다세대)를 찾는다. "
         "금액은 원 단위 정수(5억 = 500000000). 면적은 전용 평형이다. 사용자가 말하는 'N평대'는 보통 공급 평형이라 "
-        "전용으로는 약 0.77배다(예: 30평대 → 전용 23~30평).",
+        "전용으로는 약 0.77배다(예: 30평대 → 전용 23~30평). "
+        "조건에 맞는 거래가 없으면 서버가 기간·가격·역 거리를 넓혀 다시 찾고 relaxed에 적는다.",
         {
             "type": "object",
             "properties": {
                 "area": {
                     "type": "string",
-                    "description": "사용자가 말한 지역 이름 그대로(예: '해운대', '부산진구 전포동'). 부산만 찾을 수 있다",
+                    "description": "사용자가 말한 지역 이름 그대로(예: '해운대', '부산진구 전포동'). 부산만 찾을 수 있다. "
+                    "near_place만으로 찾을 때는 비운다(지역을 지어내지 않는다)",
+                },
+                "near_place": {
+                    "type": "string",
+                    "description": "직장·학교·역 같은 기준 장소의 정식 이름(줄임말은 풀어서, 예: '부산소마고' → "
+                    "'부산소프트웨어마이스터고등학교'). 이 장소에서 가까운 단지를 찾고 걸리는 시간을 붙인다",
+                },
+                "commute_mode": {
+                    "type": "string",
+                    "enum": ["transit", "walk"],
+                    "description": "기준 장소까지 가는 방법. transit 대중교통(기본), walk 걸어서",
+                },
+                "commute_minutes_max": {
+                    "type": "integer",
+                    "description": "기준 장소까지 걸리는 시간 최대(분, 5~120). 예: '30분 이내' → 30",
                 },
                 "property_type": {"type": "string", "enum": _HOME_TYPES, "description": "기본 apartment"},
                 "deal_type": {
@@ -211,7 +307,6 @@ TOOL_SPECS: list[ToolSpec] = [
                 },
                 "limit": {"type": "integer", "description": "최대 개수(1~20, 기본 10)"},
             },
-            "required": ["area"],
         },
     ),
     ToolSpec(
@@ -363,10 +458,23 @@ class AppliedConditions:
     assigned_elementary: str | None = None  # 실제로 찾은 학교 이름
     general_hospital_within_m: int | None = None
     sort: str | None = None
+    near_place: str | None = None  # 기준 장소(직장 등)의 찾은 이름
+    commute_mode: str | None = None  # transit·walk
+    commute_minutes_max: int | None = None
 
 
 def _won(value: float | None) -> int | None:
     return round(value) if value is not None else None
+
+
+def _looser(r: Range) -> Range:
+    """가격 범위를 위아래로 RELAX_PRICE_RATIO만큼 넓힌다."""
+    if not r.active:
+        return r
+    return Range(
+        r.min * (1 - RELAX_PRICE_RATIO) if r.min is not None else None,
+        r.max * (1 + RELAX_PRICE_RATIO) if r.max is not None else None,
+    )
 
 
 def _opt_int(args: dict, name: str, low: int, high: int) -> int | None:
@@ -456,11 +564,19 @@ class AgentTools:
         *,
         places: AgentPlaces | None = None,
         stations: StationList | None = None,
+        place_search: PlaceSearch | None = None,
+        transit: CommuteRoutes | None = None,
     ):
         self._repo = repo
         self._auctions = auctions
         self._places = places
         self._stations = stations
+        self._place_search = place_search
+        self._transit = transit
+        self._commute_left = COMMUTE_BUDGET
+        self.place: dict[str, Any] | None = None  # 이번 요청에서 찾은 기준 장소(직장 등): 이름·좌표
+        # 이번 요청에서 'N분 안'으로 찾은 기준 장소 이름과 N. 추천할 때 이 안에 드는 단지만 받는다
+        self._commute_limit: tuple[str, int] | None = None
         self._station_wait = STATION_WAIT_SECONDS
         self.not_applied: list[str] = []  # 이번 요청에서 빼고 찾은 조건 안내(대체 글에도 붙인다)
         self._conv = conversation
@@ -578,7 +694,20 @@ class AgentTools:
     async def _search_complexes(self, args: dict) -> dict:
         if args.get("property_type") == "land":
             return {"error": LAND_NOT_READY}
-        code, area = await self._area(args)
+        has_area = bool(str(args.get("area") or "").strip() or args.get("area_code"))
+        near = str(args.get("near_place") or "").strip()
+        if not has_area and not near:
+            raise ToolInputError("area(지역 이름)나 near_place(직장 같은 기준 장소)를 넣으세요")
+        place = await self._find_place(near) if near else None
+        mode = "walk" if args.get("commute_mode") == "walk" else "transit"
+        minutes = _opt_int(args, "commute_minutes_max", *COMMUTE_MINUTES)
+        if has_area:
+            code, area = await self._area(args)
+            box = BBox(*area["bbox"])
+        else:
+            assert place is not None
+            code, area = BUSAN_PREFIX, {"name": place["name"]}
+            box = _box_around(place["lat"], place["lng"], self._place_radius(mode, minutes))
         flt = TransactionFilter(
             property_type=_enum(PropertyType, args, "property_type", PropertyType.apartment),
             deal_type=_enum(DealType, args, "deal_type", DealType.sale),
@@ -591,12 +720,47 @@ class AgentTools:
         if flt.property_type == PropertyType.land:
             return {"error": LAND_NOT_READY}
         limit = _int(args, "limit", 10, 1, MAX_RESULTS)
-        box = BBox(*area["bbox"])
-        rows = [r for r in await self._repo.complex_markers(box, flt) if r.complex.region_code.startswith(code)]
-        rows.sort(key=lambda r: (r.latest.contract_date, r.transaction_count), reverse=True)
-        extra = await self._complex_extras(rows, box, args)
-        rows = [r for r in rows if str(r.complex.id) in extra.keep]
-        rows = _sorted(rows, extra, flt.deal_type, extra.sort)
+        commute = (place, mode, minutes) if place else None
+        if place and minutes is not None:
+            self._commute_limit = (place["name"], minutes)
+
+        async def find(f: TransactionFilter, a: dict):
+            found = [r for r in await self._repo.complex_markers(box, f) if r.complex.region_code.startswith(code)]
+            found.sort(key=lambda r: (r.latest.contract_date, r.transaction_count), reverse=True)
+            extra = await self._complex_extras(found, box, a)
+            found = [r for r in found if str(r.complex.id) in extra.keep]
+            found = _sorted(found, extra, f.deal_type, extra.sort)
+            times: dict[str, dict[str, Any]] = {}
+            if commute:
+                found, times = await self._commute(found, extra, *commute)
+            return found, extra, times
+
+        rows, extra, times = await find(flt, args)
+        first = (flt, args, rows, extra, times)
+        relaxed: list[str] = []
+        notes: list[str] = []
+        if not rows and flt.period_months < RELAX_PERIOD_MONTHS:
+            notes.append(f"최근 {flt.period_months}개월엔 없어 {RELAX_PERIOD_MONTHS}개월 거래로 찾았어요")
+            flt = replace(flt, period_months=RELAX_PERIOD_MONTHS)
+            relaxed.append("period")
+            rows, extra, times = await find(flt, args)
+        if not rows and (flt.price.active or flt.deposit.active or flt.rent.active):
+            flt = replace(flt, price=_looser(flt.price), deposit=_looser(flt.deposit), rent=_looser(flt.rent))
+            relaxed.append("price")
+            notes.append(f"가격 범위를 {round(RELAX_PRICE_RATIO * 100)}% 넓혀 찾았어요")
+            rows, extra, times = await find(flt, args)
+        station_m = _opt_int(args, "station_within_m", 100, 2000)
+        if not rows and station_m and station_m < 2000:
+            wider = min(station_m * 2, 2000)
+            args = {**args, "station_within_m": wider}
+            relaxed.append("station")
+            notes.append(f"역까지 거리를 {wider}m로 넓혀 찾았어요")
+            rows, extra, times = await find(flt, args)
+        if not rows:
+            # 넓혀도 없으면 처음 조건 그대로 '없음'으로 알린다(넓힌 값을 조건으로 보이지 않는다)
+            flt, args, rows, extra, times = first
+            relaxed = []
+        note = f"{NO_MATCH} · {', '.join(notes)}" if relaxed else None
         self.conditions = AppliedConditions(
             region=area["name"],
             property_type=flt.property_type.value,
@@ -610,35 +774,152 @@ class AgentTools:
             exclusive_area_pyeong_min=flt.exclusive_area_pyeong.min,
             exclusive_area_pyeong_max=flt.exclusive_area_pyeong.max,
             **extra.applied,
+            near_place=place["name"] if place else None,
+            commute_mode=mode if place else None,
+            commute_minutes_max=minutes if place else None,
         )
         self._complex_conditions = True
         items = []
         for row in rows[:limit]:
             card = _complex_card(row)
-            self._remember(f"complex:{card['complex_id']}", card)
+            cid = card["complex_id"]
+            if cid in times:
+                card["commute"] = times[cid]
+            if note:
+                card["note"] = note
+            self._remember(f"complex:{cid}", card)
             latest = card["latest"]
-            items.append(
-                {
-                    "complex_id": card["complex_id"],
-                    "name": card["name"],
-                    "latest_price": _price_text(latest["price"]),
-                    "latest_deposit": _price_text(latest["deposit"]),
-                    "latest_monthly_rent": _price_text(latest["monthly_rent"]),
-                    "exclusive_area_pyeong": latest["exclusive_area_pyeong"],
-                    "supply_area_pyeong": latest["supply_area_pyeong"],
-                    "floor": latest["floor"],
-                    "contract_date": latest["contract_date"],
-                    "transaction_count": row.transaction_count,
-                    "build_year": row.complex.build_year,
-                    "household_count": row.complex.household_count,
-                    **extra.near.get(card["complex_id"], {}),
-                }
-            )
+            item = {
+                "complex_id": cid,
+                "name": card["name"],
+                "latest_price": _price_text(latest["price"]),
+                "latest_deposit": _price_text(latest["deposit"]),
+                "latest_monthly_rent": _price_text(latest["monthly_rent"]),
+                "exclusive_area_pyeong": latest["exclusive_area_pyeong"],
+                "supply_area_pyeong": latest["supply_area_pyeong"],
+                "floor": latest["floor"],
+                "contract_date": latest["contract_date"],
+                "transaction_count": row.transaction_count,
+                "build_year": row.complex.build_year,
+                "household_count": row.complex.household_count,
+                **extra.near.get(cid, {}),
+            }
+            if cid in times:
+                t = times[cid]
+                item["commute"] = {"mode": t["mode"], "minutes": t["minutes"], "transfer_count": t["transfer_count"]}
+            items.append(item)
         body: dict[str, Any] = {"total": len(rows), "complexes": items}
+        if place:
+            body["place"] = {"name": place["name"], "address": place["address"]}
+        if relaxed and rows:
+            body["relaxed"] = relaxed
+            body["relaxed_note"] = note
         if extra.not_applied:
             body["not_applied"] = extra.not_applied
             self.not_applied += [n for n in extra.not_applied if n not in self.not_applied]
         return body
+
+    # ── 기준 장소(직장 등)와 걸리는 시간 ──
+
+    async def _find_place(self, name: str) -> dict[str, Any]:
+        if self._place_search is None:
+            raise ToolInputError(PLACE_SEARCH_DOWN)
+        expanded = expand_place(name)
+        queries = list(dict.fromkeys([expanded, name.replace(" ", ""), name]))
+        for query in queries:
+            try:
+                hits = await self._place_search.find_places(query, 5)
+            except (SourceUnavailable, SourceAuthError, QuotaExceeded) as e:
+                logger.warning("AI 도우미 장소 검색 실패: %s", e)
+                raise ToolInputError(PLACE_SEARCH_DOWN) from None
+            if hits:
+                # '교무실'·'행정실' 같은 부속시설보다 본 장소를 먼저 고른다
+                best = min(hits, key=lambda p: ("부속" in p.category_name, len(p.name)))
+                self.place = {"name": best.name, "lat": best.lat, "lng": best.lng}
+                return {"name": best.name, "lat": best.lat, "lng": best.lng, "address": best.address}
+        raise ToolInputError(f"'{name}'을(를) 부산에서 찾지 못했어요. 정확한 이름을 사용자에게 물어보세요")
+
+    @staticmethod
+    def _place_radius(mode: str, minutes: int | None) -> int:
+        if minutes is None:
+            return DEFAULT_RADIUS_M[mode]
+        per_minute = WALK_M_PER_MIN if mode == "walk" else TRANSIT_M_PER_MIN
+        return min(minutes * per_minute, MAX_PLACE_RADIUS_M)
+
+    async def _commute(
+        self, rows: list[ComplexMarkerRow], extra: "_Extras", place: dict, mode: str, minutes: int | None
+    ) -> tuple[list[ComplexMarkerRow], dict[str, dict[str, Any]]]:
+        """기준 장소에서 가까운 순으로 걸리는 시간을 붙이고, 시간 조건이 있으면 그 안인 단지만 남긴다.
+
+        걷기는 직선거리로 어림하고, 대중교통은 가까운 단지 MAX_COMMUTE_CHECKS곳만 ODsay로 묻는다(24시간 캐시).
+        """
+        radius = self._place_radius(mode, minutes)
+        lat, lng = place["lat"], place["lng"]
+        near = sorted(((distance_m(r.complex.lat, r.complex.lng, lat, lng), r) for r in rows), key=lambda x: x[0])
+        near = [(d, r) for d, r in near if d <= radius]
+        base = {"place_name": place["name"], "place_lat": lat, "place_lng": lng}
+
+        def walk(d: float) -> dict[str, Any]:
+            return {**base, "mode": "walk", "minutes": walk_minutes(d), "transfer_count": None}
+
+        times: dict[str, dict[str, Any]] = {}
+        if mode == "walk":
+            for d, r in near:
+                times[str(r.complex.id)] = walk(d)
+        else:
+            checks = near[: min(MAX_COMMUTE_CHECKS, self._commute_left)]
+            # 호출 상한을 다 썼으면 ODsay가 안 될 때와 같이 다룬다(빈 결과를 '없음'으로 보이지 않는다)
+            results = await self._transit_times([r for _, r in checks], lat, lng) if checks or not near else None
+            if results is None:
+                if minutes is None:
+                    extra.not_applied.append(TRANSIT_NOT_READY)
+                    return [r for _, r in near], {}
+                # 'N분 안'을 대중교통으로 확인할 수 없으면 걸어서도 N분 안인 곳만 남긴다(넘는 곳을 보여 주지 않는다)
+                note = TRANSIT_NOT_READY_WALK.format(minutes=minutes)
+                if note not in extra.not_applied:
+                    extra.not_applied.append(note)
+                checks, results = [], []
+                for d, r in near:
+                    times[str(r.complex.id)] = walk(d)
+            for (d, r), res in zip(checks, results, strict=True):
+                if res is None:
+                    continue
+                if isinstance(res, UnavailableReason):
+                    if res == UnavailableReason.too_close or walk_minutes(d) <= (minutes or 0):
+                        times[str(r.complex.id)] = walk(d)
+                    continue
+                times[str(r.complex.id)] = {
+                    **base,
+                    "mode": "transit",
+                    "minutes": res.total_minutes,
+                    "transfer_count": res.transfer_count,
+                }
+        kept = [r for _, r in near if str(r.complex.id) in times]
+        if minutes is not None:
+            kept = [r for r in kept if times[str(r.complex.id)]["minutes"] <= minutes]
+        if extra.sort == "recent":
+            kept.sort(key=lambda r: times[str(r.complex.id)]["minutes"])
+        return kept, times
+
+    async def _transit_times(self, rows: list[ComplexMarkerRow], lat: float, lng: float):
+        """단지마다 가장 빠른 경로(Route) 또는 이유(UnavailableReason). ODsay가 모두 안 되면 None."""
+        if self._transit is None or not rows:
+            return None if self._transit is None else []
+        self._commute_left -= len(rows)
+        gate = asyncio.Semaphore(COMMUTE_CONCURRENCY)
+        transit = self._transit
+
+        async def one(r: ComplexMarkerRow):
+            async with gate:
+                result = await transit.routes(r.complex.lat, r.complex.lng, lat, lng, 1)
+            if result.unavailable_reason is not None:
+                return result.unavailable_reason
+            return result.routes[0] if result.routes else UnavailableReason.no_route
+
+        results = await asyncio.gather(*(one(r) for r in rows))
+        if all(x == UnavailableReason.source_unavailable for x in results):
+            return None
+        return [None if x == UnavailableReason.source_unavailable else x for x in results]
 
     async def _complex_extras(self, rows: list[ComplexMarkerRow], box: BBox, args: dict) -> "_Extras":
         """단지 정보(준공연도·세대수)와 주변(역·초등학교·학구도·종합병원) 조건을 적용한다.
@@ -892,6 +1173,10 @@ class AgentTools:
                 rejected += 1
                 dropped += 1
                 continue
+            if not self._within_commute(key, card):
+                # 'N분 안'을 찾는데 시간 조건 없이 찾은 단지(지역 검색·지난 질문)나 N분을 넘는 단지는 뺀다
+                dropped += 1
+                continue
             if key in seen or len(picked) >= MAX_RECOMMENDATIONS:
                 dropped += 1
                 continue
@@ -918,6 +1203,13 @@ class AgentTools:
             "kept": [c.get("name") or c.get("title") or c.get("address") for c in picked],
             "message": RETRY_RECOMMEND.format(dropped=dropped, accepted=len(picked)),
         }
+
+    def _within_commute(self, key: str, card: dict[str, Any]) -> bool:
+        if self._commute_limit is None or not key.startswith("complex:"):
+            return True
+        name, minutes = self._commute_limit
+        commute = card.get("commute")
+        return bool(commute) and commute["place_name"] == name and commute["minutes"] <= minutes
 
     def _remember(self, key: str, card: dict[str, Any]) -> None:
         found = self._conv.found

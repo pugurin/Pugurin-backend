@@ -241,6 +241,15 @@ class KakaoGeocoder:
             if hit:
                 found[hit.station_id] = hit
 
+    async def find_places(self, query: str, limit: int) -> list[Place]:
+        """부산 안 장소(학교·회사·역 등)를 이름으로 찾는다(AI 도우미의 기준 장소). 정확도 순, 부산 주소만."""
+        params = {"query": query.strip(), "rect": BUSAN_RECT, "size": max(1, min(limit, KEYWORD_PAGE_SIZE))}
+        body = await self._get_json(
+            self._keyword_url, params, retries=KEYWORD_RETRIES, timeout=KEYWORD_TIMEOUT_SECONDS, strict=True
+        )
+        found = [p for p in map(_place, body.get("documents", [])) if p]
+        return [p for p in found if p.address.startswith("부산")][:limit]
+
     async def count_places(self, query: str, category: str, lat: float, lng: float, radius_m: int) -> PlaceCount:
         """좌표 반경 안에서 키워드로 찾은 장소 중 분류(category_name)에 category가 든 곳의 수.
 

@@ -6,7 +6,13 @@ from fastapi.responses import JSONResponse
 
 from app.core.errors import ErrorCode, error_body
 from app.routers.deps import ContainerDep, DeviceIdDep, require_market_data
-from app.schemas.agent import AgentChatData, AgentChatRequest, AgentChatResponse, AppliedConditionsOut
+from app.schemas.agent import (
+    AgentChatData,
+    AgentChatRequest,
+    AgentChatResponse,
+    AgentPlaceOut,
+    AppliedConditionsOut,
+)
 from app.schemas.common import DataMeta
 from app.services.agent_service import ChatRateLimited
 
@@ -64,6 +70,7 @@ async def chat(body: AgentChatRequest, request: Request, container: ContainerDep
             recommendations=answer.recommendations,
             needs_more_info=answer.needs_more_info,
             applied_conditions=AppliedConditionsOut(**asdict(conditions)) if conditions else None,
+            place=AgentPlaceOut(**answer.place) if answer.place else None,
         ),
         meta=DataMeta(data_as_of=answer.data_as_of),
     )

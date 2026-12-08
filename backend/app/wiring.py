@@ -66,6 +66,7 @@ from app.services.parcel_service import ParcelService
 from app.services.readiness_service import ReadinessService
 from app.services.redevelopment_service import RedevelopmentService
 from app.services.search_service import SearchService
+from app.services.station_service import BusStopSource, StationService, SubwaySource
 from app.services.stats_service import StatsService
 from app.services.transaction_service import TransactionService
 from app.services.transit_service import TransitService, TransitSource
@@ -94,6 +95,7 @@ class Container:
     email_service: EmailService
     transit_service: TransitService
     leisure_service: LeisureService
+    station_service: StationService
     auth_service: AuthService
     agent_service: AgentService
     oauth_providers: Mapping[SocialProvider, OAuthProvider] = field(default_factory=dict)
@@ -102,6 +104,7 @@ class Container:
     db_engine: AsyncEngine | None = None
     redis: Redis | None = None
     transit_source: TransitSource | None = None
+    bus_stop_source: BusStopSource | None = None
     chat_model: ChatModel | None = None
     market_repo: MarketRepository | None = None
     # /leisure/places 전용 기기별 한도(카카오 호출 보호)
@@ -128,7 +131,9 @@ class Container:
             await close()
         for provider in (*self.oauth_providers.values(), *self.social_unlinkers.values()):
             await provider.aclose()
-        for source in (self.transit_source, self.chat_model):
+        sources = (self.transit_source, self.bus_stop_source, self.chat_model)
+        # 버스정류장은 보통 길찾기와 같은 ODsay 클라이언트라 한 번만 닫는다
+        for source in {id(s): s for s in sources if s is not None}.values():
             close = getattr(source, "aclose", None)
             if close is not None:
                 await close()
@@ -208,6 +213,8 @@ def build_container(
     transit_source: TransitSource | None = None,
     leisure_source: PlaceCounter | None = None,
     leisure_finder: PlaceFinder | None = None,
+    subway_source: SubwaySource | None = None,
+    bus_stop_source: BusStopSource | None = None,
     email_sender: EmailSender | None = None,
     chat_model: ChatModel | None = None,
     agent_places: AgentPlaces | None = None,
@@ -228,6 +235,9 @@ def build_container(
         )
     if transit_source is None and settings.odsay_api_key:
         transit_source = OdsayClient(settings.odsay_api_key)
+    # 단지 주변 버스정류장도 같은 ODsay 키를 쓴다. 키가 없으면 bus: null
+    if bus_stop_source is None and isinstance(transit_source, OdsayClient):
+        bus_stop_source = transit_source
     db_engine = make_engine(settings.database_url) if settings.database_url else None
     if market_repo is None:
         market_repo = _real_market(settings, db_engine, as_of)
@@ -246,6 +256,9 @@ def build_container(
         leisure_source = address_search
     if leisure_finder is None and isinstance(address_search, KakaoGeocoder):
         leisure_finder = address_search
+    # 단지 주변 지하철역도 같은 카카오 키(카테고리 검색)를 쓴다. 키가 없으면 subway: null
+    if subway_source is None and isinstance(address_search, KakaoGeocoder):
+        subway_source = address_search
     facility_repo = PostgresFacilityRepository(db_engine) if db_engine else None
     # 학교 이름 검색은 학교 표(DB)에서 한다
     if school_search is None:
@@ -340,7 +353,9 @@ def build_container(
         # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable)
         transit_service=TransitService(transit_source, clock),
         leisure_service=LeisureService(leisure_source, clock, finder=leisure_finder),
+        station_service=StationService(subway_source, bus_stop_source, clock),
         transit_source=transit_source,
+        bus_stop_source=bus_stop_source,
         auth_service=auth_service,
         agent_service=agent_service,
         chat_model=chat_model,

@@ -41,6 +41,7 @@ from app.routers import (
     parcels,
     redevelopments,
     search,
+    stations,
     stats,
     transactions,
     transit,
@@ -49,6 +50,7 @@ from app.routers import (
 from app.routers.deps import require_device_id
 from app.services.agent_tools import AgentPlaces, StationList
 from app.services.leisure_service import PlaceCounter, PlaceFinder
+from app.services.station_service import BusStopSource, SubwaySource
 from app.services.transit_service import TransitSource
 from app.wiring import build_container
 
@@ -79,6 +81,8 @@ def create_app(
     transit_source: TransitSource | None = None,
     leisure_source: PlaceCounter | None = None,
     leisure_finder: PlaceFinder | None = None,
+    subway_source: SubwaySource | None = None,
+    bus_stop_source: BusStopSource | None = None,
     email_sender: EmailSender | None = None,
     chat_model: ChatModel | None = None,
     agent_places: AgentPlaces | None = None,
@@ -102,6 +106,8 @@ def create_app(
         transit_source=transit_source,
         leisure_source=leisure_source,
         leisure_finder=leisure_finder,
+        subway_source=subway_source,
+        bus_stop_source=bus_stop_source,
         school_search=school_search,
         email_sender=email_sender,
         chat_model=chat_model,
@@ -157,6 +163,7 @@ def create_app(
         auctions,
         facilities,
         leisure,
+        stations,
         redevelopments,
         interests,
         notifications,

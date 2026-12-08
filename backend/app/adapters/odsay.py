@@ -1,4 +1,4 @@
-"""ODsay LAB 대중교통 길찾기(`searchPubTransPathT`)와 노선 그래픽(`loadLane`).
+"""ODsay LAB 대중교통 길찾기(`searchPubTransPathT`), 노선 그래픽(`loadLane`), 반경 안 버스정류장(`pointSearch`).
 
 - 좌표는 WGS84이고, ODsay는 X=경도·Y=위도로 받는다.
 - 키(`ODSAY_API_KEY`, Server 플랫폼 키, 허용 IP 등록)는 요청 파라미터로만 쓰고 예외 메시지·로그에 넣지 않는다.
@@ -20,6 +20,11 @@ BASE_URL = "https://api.odsay.com/v1/api"
 _MODES = {1: "subway", 2: "bus", 3: "walk"}
 # loadLane의 class: 1 버스, 2 지하철
 _LANE_CLASS = {"bus": 1, "subway": 2}
+
+# pointSearch의 stationClass: 1 버스정류장, 2 지하철역
+BUS_STATION_CLASS = 1
+# 결과가 없을 때의 에러 코드. 빈 목록으로 본다
+_NO_RESULT = {"-99"}
 
 # 부산권 도시철도 공식 노선색. 이름에 이 글자가 들어 있으면 그 색을 쓴다(모르면 null)
 _SUBWAY_COLORS = (
@@ -277,6 +282,45 @@ def attach_paths(route: Route, lanes: list[tuple[int | None, list[list[float]]]]
     return replace(route, legs=legs)
 
 
+@dataclass(frozen=True)
+class BusStop:
+    id: str  # ODsay stationID
+    name: str
+    ars_id: str | None  # 정류장 번호(예: "09-123"). 같은 이름의 방향별 정류장을 가른다
+    lat: float
+    lng: float
+
+
+def _bus_stop(item: dict) -> BusStop | None:
+    station_class = _int(item.get("stationClass"))
+    if station_class is not None and station_class != BUS_STATION_CLASS:
+        return None
+    sid, name = _text(item.get("stationID")), _text(item.get("stationName"))
+    try:
+        lng, lat = float(item["x"]), float(item["y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if sid is None or name is None:
+        return None
+    return BusStop(sid, name, _text(item.get("arsID")), lat, lng)
+
+
+def parse_bus_stops(data: dict) -> list[BusStop]:
+    """pointSearch 응답 → 버스정류장(같은 stationID는 한 번). 결과 없음(-99)은 빈 목록, 다른 에러는 OdsayError."""
+    if (err := _error(data)) is not None:
+        if err.code in _NO_RESULT:
+            return []
+        raise err
+    stations = (data.get("result") or {}).get("station") or []
+    if isinstance(stations, dict):
+        stations = [stations]
+    found: dict[str, BusStop] = {}
+    for item in stations:
+        if isinstance(item, dict) and (stop := _bus_stop(item)) is not None:
+            found.setdefault(stop.id, stop)
+    return list(found.values())
+
+
 class OdsayClient(JsonApiClient):
     def __init__(
         self,
@@ -295,6 +339,11 @@ class OdsayClient(JsonApiClient):
     async def search(self, from_lng: float, from_lat: float, to_lng: float, to_lat: float) -> list[Route]:
         params = {"SX": from_lng, "SY": from_lat, "EX": to_lng, "EY": to_lat, "apiKey": self._key}
         return parse_routes(await self.get_json(f"{self._base}/searchPubTransPathT", params, "ODsay 길찾기"))
+
+    async def nearby_bus_stops(self, lat: float, lng: float, radius_m: int) -> list[BusStop]:
+        """좌표 반경 안 버스정류장(거리는 주지 않는다. 정렬·거리는 서비스가 좌표로 계산한다)."""
+        params = {"x": lng, "y": lat, "radius": radius_m, "stationClass": BUS_STATION_CLASS, "apiKey": self._key}
+        return parse_bus_stops(await self.get_json(f"{self._base}/pointSearch", params, "ODsay 정류장 검색"))
 
     async def lanes(self, map_obj: str) -> list[tuple[int | None, list[list[float]]]]:
         params = {"mapObject": f"0:0@{map_obj}", "apiKey": self._key}

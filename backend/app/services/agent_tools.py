@@ -114,6 +114,7 @@ PLACE_ABBREVIATIONS = {
     "부산시청": "부산광역시청",
 }
 TRANSIT_NOT_READY = "대중교통 시간을 지금 확인할 수 없어 직선거리로 가까운 곳을 찾았어요"
+TRANSIT_NOT_READY_WALK = "대중교통 시간을 지금 확인할 수 없어 걸어서 {minutes}분 안인 곳만 찾았어요"
 PLACE_SEARCH_DOWN = "장소 검색을 지금 쓸 수 없어요. 지역 이름(area)으로 찾거나 사용자에게 동네를 물어보세요"
 # ── 조건에 맞는 거래가 없을 때 넓혀 찾기 ──
 RELAX_PERIOD_MONTHS = 36
@@ -574,6 +575,8 @@ class AgentTools:
         self._transit = transit
         self._commute_left = COMMUTE_BUDGET
         self.place: dict[str, Any] | None = None  # 이번 요청에서 찾은 기준 장소(직장 등): 이름·좌표
+        # 이번 요청에서 'N분 안'으로 찾은 기준 장소 이름과 N. 추천할 때 이 안에 드는 단지만 받는다
+        self._commute_limit: tuple[str, int] | None = None
         self._station_wait = STATION_WAIT_SECONDS
         self.not_applied: list[str] = []  # 이번 요청에서 빼고 찾은 조건 안내(대체 글에도 붙인다)
         self._conv = conversation
@@ -718,6 +721,8 @@ class AgentTools:
             return {"error": LAND_NOT_READY}
         limit = _int(args, "limit", 10, 1, MAX_RESULTS)
         commute = (place, mode, minutes) if place else None
+        if place and minutes is not None:
+            self._commute_limit = (place["name"], minutes)
 
         async def find(f: TransactionFilter, a: dict):
             found = [r for r in await self._repo.complex_markers(box, f) if r.complex.region_code.startswith(code)]
@@ -863,11 +868,19 @@ class AgentTools:
                 times[str(r.complex.id)] = walk(d)
         else:
             checks = near[: min(MAX_COMMUTE_CHECKS, self._commute_left)]
-            results = await self._transit_times([r for _, r in checks], lat, lng)
+            # 호출 상한을 다 썼으면 ODsay가 안 될 때와 같이 다룬다(빈 결과를 '없음'으로 보이지 않는다)
+            results = await self._transit_times([r for _, r in checks], lat, lng) if checks or not near else None
             if results is None:
-                extra.not_applied.append(TRANSIT_NOT_READY)
-                kept = [r for _, r in near]
-                return kept, {}
+                if minutes is None:
+                    extra.not_applied.append(TRANSIT_NOT_READY)
+                    return [r for _, r in near], {}
+                # 'N분 안'을 대중교통으로 확인할 수 없으면 걸어서도 N분 안인 곳만 남긴다(넘는 곳을 보여 주지 않는다)
+                note = TRANSIT_NOT_READY_WALK.format(minutes=minutes)
+                if note not in extra.not_applied:
+                    extra.not_applied.append(note)
+                checks, results = [], []
+                for d, r in near:
+                    times[str(r.complex.id)] = walk(d)
             for (d, r), res in zip(checks, results, strict=True):
                 if res is None:
                     continue
@@ -1160,6 +1173,10 @@ class AgentTools:
                 rejected += 1
                 dropped += 1
                 continue
+            if not self._within_commute(key, card):
+                # 'N분 안'을 찾는데 시간 조건 없이 찾은 단지(지역 검색·지난 질문)나 N분을 넘는 단지는 뺀다
+                dropped += 1
+                continue
             if key in seen or len(picked) >= MAX_RECOMMENDATIONS:
                 dropped += 1
                 continue
@@ -1186,6 +1203,13 @@ class AgentTools:
             "kept": [c.get("name") or c.get("title") or c.get("address") for c in picked],
             "message": RETRY_RECOMMEND.format(dropped=dropped, accepted=len(picked)),
         }
+
+    def _within_commute(self, key: str, card: dict[str, Any]) -> bool:
+        if self._commute_limit is None or not key.startswith("complex:"):
+            return True
+        name, minutes = self._commute_limit
+        commute = card.get("commute")
+        return bool(commute) and commute["place_name"] == name and commute["minutes"] <= minutes
 
     def _remember(self, key: str, card: dict[str, Any]) -> None:
         found = self._conv.found

@@ -143,10 +143,64 @@ def test_too_close_for_transit_counts_as_walk():
 def test_transit_down_falls_back_to_distance_and_says_so():
     cards = probe_cards()
     t = tools(FakePlaceSearch([place_near(cards[0])]), FakeTransit(UnavailableReason.source_unavailable))
-    body = search(t, near_place="부산소프트웨어마이스터고", commute_minutes_max=30)
+    body = search(t, near_place="부산소프트웨어마이스터고")
     assert body["complexes"]
     assert any("대중교통" in n for n in body["not_applied"])
     assert all(c.get("commute") is None or c["commute"]["mode"] == "walk" for c in body["complexes"])
+
+
+def test_transit_down_with_time_limit_keeps_only_homes_walkable_in_time():
+    # 대중교통 시간을 못 받으면 'N분 안'을 확인할 수 없다. 걸어서도 N분 안인 곳만 남긴다
+    cards = probe_cards()
+    t = tools(FakePlaceSearch([place_near(cards[0])]), FakeTransit(UnavailableReason.source_unavailable))
+    body = search(t, near_place="부산소프트웨어마이스터고", commute_minutes_max=10)
+    assert body["complexes"]
+    assert len(body["complexes"]) < len(cards)
+    for c in body["complexes"]:
+        assert c["commute"]["mode"] == "walk" and c["commute"]["minutes"] <= 10
+    assert any("걸어서 10분" in n for n in body["not_applied"])
+
+
+def recommend(t: AgentTools, ids: list[str]) -> dict:
+    items = [{"kind": "complex", "id": i, "reason": "가까워요"} for i in ids]
+    return asyncio.run(t.run("recommend", {"items": items, "reply": f"{len(ids)}곳을 찾았어요"}))
+
+
+def test_recommend_drops_homes_outside_the_commute_limit():
+    # 같은 대화에서 시간 조건 없이 찾은 단지(지역 검색·지난 질문)를 모델이 추천해도 'N분 안'이 아니면 뺀다
+    cards = probe_cards()
+    t = tools(FakePlaceSearch([place_near(cards[0])]), FakeTransit())
+    area = search(t, area="해운대")
+    near = search(t, near_place="부산소프트웨어마이스터고", commute_minutes_max=10)
+    inside = {c["complex_id"] for c in near["complexes"][:5]}  # 추천은 6개까지
+    timed = {c["complex_id"] for c in near["complexes"]}
+    outside = [c["complex_id"] for c in area["complexes"] if c["complex_id"] not in timed]
+    assert inside and outside
+    result = recommend(t, [*inside, outside[0]])
+    assert result["accepted"] == len(inside) and result["dropped"] == 1
+    assert {r["complex_id"] for r in t.recommendations} == inside
+    assert all(r["commute"]["minutes"] <= 10 for r in t.recommendations)
+
+
+def test_recommend_drops_homes_timed_to_another_place():
+    cards = probe_cards()
+    other = place_near(cards[-1], "부산대학교")
+    t = tools(FakePlaceSearch([place_near(cards[0]), other]), FakeTransit())
+    far = search(t, near_place="부산대학교", commute_minutes_max=90)
+    near = search(t, near_place="부산소프트웨어마이스터고", commute_minutes_max=10)
+    inside = {c["complex_id"] for c in near["complexes"]}
+    stale = [c["complex_id"] for c in far["complexes"] if c["complex_id"] not in inside]
+    assert stale
+    result = recommend(t, [stale[0]])
+    assert result["accepted"] == 0 and result["dropped"] == 1
+
+
+def test_recommend_keeps_everything_without_a_time_limit():
+    cards = probe_cards()
+    t = tools(FakePlaceSearch([place_near(cards[0])]), FakeTransit())
+    area = search(t, area="해운대")
+    ids = [c["complex_id"] for c in area["complexes"][:3]]
+    assert recommend(t, ids) == {"accepted": 3}
 
 
 def test_abbreviated_place_is_expanded_before_lookup():
@@ -404,3 +458,13 @@ def test_kakao_find_places_searches_busan_only():
     assert (
         params["query"] == "부산소프트웨어마이스터고" and params["rect"] and seen[0].url.path.endswith("keyword.json")
     )
+
+
+def test_used_up_transit_budget_falls_back_to_walk_instead_of_nothing():
+    # 요청 하나의 ODsay 호출 상한을 다 쓰면 '없음'이 아니라 걸어서 N분 안인 곳으로 찾는다
+    cards = probe_cards()
+    t = tools(FakePlaceSearch([place_near(cards[0])]), FakeTransit())
+    t._commute_left = 0
+    body = search(t, near_place="부산소프트웨어마이스터고", commute_minutes_max=10)
+    assert body["complexes"]
+    assert all(c["commute"]["mode"] == "walk" and c["commute"]["minutes"] <= 10 for c in body["complexes"])

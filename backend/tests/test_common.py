@@ -64,6 +64,7 @@ def test_openapi_schema_builds_for_all_endpoints(client):
         f"{API}/nearby",
         f"{API}/complexes/{{complex_id}}/nearby",
         f"{API}/complexes/{{complex_id}}/leisure",
+        f"{API}/complexes/{{complex_id}}/stations",
         f"{API}/leisure/places",
         f"{API}/schools",
         f"{API}/schools/{{school_id}}/zone",

@@ -551,3 +551,39 @@ def test_unreadable_old_cache_entry_is_ignored():
     redis.data[name] = "{not json"
     routes(redis_service(fake, redis))
     assert fake.searches == 2
+
+
+def odsay_429(message: str) -> httpx.Response:
+    return httpx.Response(200, json={"error": {"code": "429", "message": message}})
+
+
+def test_odsay_pauses_and_retries_a_burst_429_but_not_the_daily_quota():
+    slept: list[float] = []
+
+    async def no_sleep(s: float) -> None:
+        slept.append(s)
+
+    def client_for(first_message: str, ok_after: int):
+        seen = {"n": 0}
+
+        def handler(request):
+            seen["n"] += 1
+            if seen["n"] <= ok_after:
+                return odsay_429(first_message)
+            return httpx.Response(200, json=search_response(subway_path()))
+
+        c = OdsayClient("K", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)), retries=0, sleep=no_sleep)
+        return c, seen
+
+    async def run():
+        burst, seen = client_for("Too Many Requests", ok_after=2)
+        routes = await burst.search(HOME[1], HOME[0], WORK[1], WORK[0])
+        daily, daily_seen = client_for("Daily quota exceeded", ok_after=99)
+        with pytest.raises(OdsayError):
+            await daily.search(HOME[1], HOME[0], WORK[1], WORK[0])
+        return routes, seen["n"], daily_seen["n"]
+
+    routes, burst_calls, daily_calls = asyncio.run(run())
+    assert routes[0].total_minutes == 38 and burst_calls == 3  # 두 번 쉬고 세 번째에 성공
+    assert daily_calls == 1  # 하루 한도는 다시 부르지 않는다
+    assert len(slept) == 2

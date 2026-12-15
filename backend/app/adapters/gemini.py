@@ -5,8 +5,10 @@
 - 모델이 준 내용(`raw`)은 같은 요청 안에서 그대로 돌려준다(Gemini 3의 thought signature를 잃지 않게).
 """
 
+import asyncio
 import math
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -17,6 +19,10 @@ from google.genai import errors, types
 from app.repositories.ports import SourceUnavailable
 
 DEFAULT_RETRY_SECONDS = 60
+# 잠깐 막혔다 풀리는 서버 쪽 오류(과부하 503 등)는 사용자가 다시 묻지 않게 서버가 한두 번 더 시도한다
+TRANSIENT_CODES = {500, 502, 503, 504}
+RETRIES = 2
+RETRY_BACKOFF_SECONDS = 1.0
 # 안전 필터 등으로 답이 막힌 종료 이유. 이때는 "결과 없음"이 아니라 따로 안내한다
 _BLOCKED = {
     types.FinishReason.SAFETY,
@@ -155,7 +161,11 @@ class GeminiChatModel:
         max_output_tokens: int = 1024,
         thinking_level: str = "",
         client: genai.Client | None = None,
+        retries: int = RETRIES,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
+        self._retries = retries
+        self._sleep = sleep
         self._client = client or genai.Client(api_key=api_key)
         self._model = model
         self._max_output_tokens = max_output_tokens  # 답 길이 상한(긴 답이 기록에 쌓여 다음 입력을 키우지 않게)
@@ -186,18 +196,27 @@ class GeminiChatModel:
                 else None
             ),
         )
-        try:
-            response = await self._client.aio.models.generate_content(
-                model=self._model, contents=[_content(m) for m in messages], config=config
-            )
-        except errors.APIError as e:
-            if e.code == 429:
-                raise ModelRateLimited(*_rate_limit(e.details)) from None
-            # 메시지 본문은 남기지 않는다(요청 내용이 섞일 수 있다)
-            raise SourceUnavailable(f"Gemini 호출 실패: {e.code} {e.status}") from None
-        except (httpx.HTTPError, OSError) as e:
-            raise SourceUnavailable(f"Gemini 연결 실패: {type(e).__name__}") from None
-        return _reply(response)
+        contents = [_content(m) for m in messages]
+        for attempt in range(self._retries + 1):
+            try:
+                response = await self._client.aio.models.generate_content(
+                    model=self._model, contents=contents, config=config
+                )
+            except errors.APIError as e:
+                if e.code == 429:
+                    raise ModelRateLimited(*_rate_limit(e.details)) from None  # 할당량은 다시 시도해도 같다
+                # 메시지 본문은 남기지 않는다(요청 내용이 섞일 수 있다)
+                failure = SourceUnavailable(f"Gemini 호출 실패: {e.code} {e.status}")
+                retry = e.code in TRANSIENT_CODES
+            except (httpx.HTTPError, OSError) as e:
+                failure = SourceUnavailable(f"Gemini 연결 실패: {type(e).__name__}")
+                retry = True
+            else:
+                return _reply(response)
+            if not retry or attempt >= self._retries:
+                raise failure from None
+            await self._sleep(RETRY_BACKOFF_SECONDS * 2**attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def aclose(self) -> None:
         await self._client.aio.aclose()

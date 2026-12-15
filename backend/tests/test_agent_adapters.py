@@ -44,7 +44,12 @@ class FakeClient:
         self.aio = self
 
 
+async def _no_sleep(_seconds: float) -> None:
+    return None
+
+
 def gemini(result, **kw) -> tuple[GeminiChatModel, FakeModels]:
+    kw.setdefault("sleep", _no_sleep)
     client = FakeClient(result)
     return GeminiChatModel("key", "m", client=client, **kw), client.models  # type: ignore[arg-type]
 
@@ -309,3 +314,54 @@ def test_redis_quota_failure_is_source_unavailable():
     quota = RedisChatQuota(redis, QuotaLimits(per_minute=5, per_day=5), lambda: datetime.now(KST))  # type: ignore[arg-type]
     with pytest.raises(SourceUnavailable):
         asyncio.run(quota.hit("d", "ip"))
+
+
+class FlakyModels(FakeModels):
+    """앞의 몇 번은 오류, 그다음은 성공."""
+
+    def __init__(self, errors_first: list[Exception], ok):
+        super().__init__(ok)
+        self.errors_first = errors_first
+        self.calls = 0
+
+    async def generate_content(self, *, model, contents, config):
+        self.calls += 1
+        if self.errors_first:
+            raise self.errors_first.pop(0)
+        return self.result
+
+
+def flaky(errors_first, ok, **kw) -> tuple[GeminiChatModel, FlakyModels]:
+    client = FakeClient(ok)
+    client.models = FlakyModels(errors_first, ok)
+    kw.setdefault("sleep", _no_sleep)
+    return GeminiChatModel("key", "m", client=client, **kw), client.models  # type: ignore[arg-type]
+
+
+def overloaded():
+    return errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE", "message": "x"}})
+
+
+def test_gemini_retries_a_transient_503_so_the_user_need_not_ask_again():
+    model, fake = flaky([overloaded()], response(types.Part(text="찾았어요.")))
+    assert generate(model).text == "찾았어요." and fake.calls == 2
+
+
+def test_gemini_gives_up_after_the_retries():
+    model, fake = flaky([overloaded(), overloaded(), overloaded()], response(types.Part(text="x")))
+    with pytest.raises(SourceUnavailable):
+        generate(model)
+    assert fake.calls == 3  # 처음 + 재시도 2번
+
+
+def test_gemini_retries_connection_errors():
+    model, fake = flaky([httpx.ConnectError("x")], response(types.Part(text="ok")))
+    assert generate(model).text == "ok" and fake.calls == 2
+
+
+def test_gemini_quota_and_client_errors_are_not_retried():
+    bad = errors.ClientError(400, {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "x"}})
+    model, fake = flaky([bad], response(types.Part(text="x")))
+    with pytest.raises(SourceUnavailable):
+        generate(model)
+    assert fake.calls == 1

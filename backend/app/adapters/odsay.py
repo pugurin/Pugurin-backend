@@ -331,10 +331,27 @@ class OdsayClient(JsonApiClient):
         retries: int = 1,
         backoff_seconds: float = 0.5,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        rate_limit_retries: int = 2,
+        max_concurrent: int = 3,
     ):
         super().__init__(http or httpx.AsyncClient(timeout=10), retries, backoff_seconds, sleep)
         self._key = key
         self._base = base_url.rstrip("/")
+        self._rate_limit_retries = rate_limit_retries
+        # ODsay는 순간 호출이 몰리면 429를 주므로 동시에 나가는 호출 수를 제한한다
+        self._gate = asyncio.Semaphore(max_concurrent)
+
+    async def get_json(self, url: str, params: dict, name: str) -> dict:
+        """호출이 몰리면 ODsay는 HTTP 200 본문에 오류 429를 준다. 하루 한도가 아니면 쉬고 다시 부른다."""
+        async with self._gate:
+            for attempt in range(self._rate_limit_retries + 1):
+                data = await super().get_json(url, params, name)
+                err = _error(data) if isinstance(data, dict) else None
+                burst = err is not None and err.code == "429" and "daily" not in str(err).lower()
+                if not burst or attempt >= self._rate_limit_retries:
+                    return data
+                await self._sleep(self._backoff * 2**attempt)
+        raise AssertionError("unreachable")  # pragma: no cover
 
     async def search(self, from_lng: float, from_lat: float, to_lng: float, to_lat: float) -> list[Route]:
         params = {"SX": from_lng, "SY": from_lat, "EX": to_lng, "EY": to_lat, "apiKey": self._key}

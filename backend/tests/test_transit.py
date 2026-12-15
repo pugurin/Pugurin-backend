@@ -7,10 +7,11 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import RedisError
 
 from app.adapters.odsay import OdsayClient, OdsayError, attach_paths, line_color, parse_lanes, parse_routes
 from app.repositories.ports import SourceUnavailable
-from app.services.transit_service import CACHE_SECONDS, TransitService, UnavailableReason
+from app.services.transit_service import CACHE_SECONDS, RedisTransitCache, TransitService, UnavailableReason
 from tests.conftest import API, FIXED_NOW
 from tests.fakes.app import create_app
 
@@ -484,3 +485,69 @@ def test_village_bus_rides_free_with_a_known_fare():
 
 def test_only_village_buses_keep_the_odsay_fare():
     assert fare_of(path_of(2400, ride_bus("강서구7-1", 3), ride_bus("강서구8", 3))) == 2400
+
+
+class FakeRedis:
+    """Redis의 get·set(ex)만 흉내 낸다. broken이면 RedisError."""
+
+    def __init__(self, broken: bool = False):
+        self.data: dict[str, str] = {}
+        self.ttl: dict[str, int] = {}
+        self.broken = broken
+
+    async def get(self, name):
+        if self.broken:
+            raise RedisError("down")
+        return self.data.get(name)
+
+    async def set(self, name, value, ex=None):
+        if self.broken:
+            raise RedisError("down")
+        self.data[name] = value
+        self.ttl[name] = ex
+
+
+def redis_service(source, redis) -> TransitService:
+    return TransitService(source, lambda: FIXED_NOW, cache=RedisTransitCache(redis, lambda: FIXED_NOW))
+
+
+def test_redis_cache_survives_a_restart_and_keeps_routes_intact():
+    redis, fake = FakeRedis(), FakeOdsay()
+    first = routes(redis_service(fake, redis), limit=2)
+    assert fake.searches == 1 and len(redis.data) == 1
+    assert list(redis.ttl.values()) == [CACHE_SECONDS]
+    # 서버를 다시 띄운 것과 같다: 새 서비스, 같은 Redis. ODsay는 부르지 않는다
+    again = routes(redis_service(fake, redis), limit=2)
+    assert fake.searches == 1
+    assert again.routes == first.routes and again.data_as_of == FIXED_NOW
+    assert [leg.line for leg in again.routes[0].legs] == [leg.line for leg in first.routes[0].legs]
+
+
+def test_redis_cache_keeps_lane_paths_once_fetched():
+    redis, fake = FakeRedis(), FakeOdsay()
+    routes(redis_service(fake, redis), limit=1, include_path=True)
+    assert len(fake.lane_calls) == 1
+    again = routes(redis_service(fake, redis), limit=1, include_path=True)
+    assert len(fake.lane_calls) == 1 and any(leg.path for leg in again.routes[0].legs)
+
+
+def test_redis_cache_keeps_no_route_answers():
+    redis, fake = FakeRedis(), FakeOdsay(error=OdsayError("-99", "결과 없음"))
+    routes(redis_service(fake, redis))
+    again = routes(redis_service(fake, redis))
+    assert fake.searches == 1 and again.unavailable_reason == UnavailableReason.no_route
+
+
+def test_redis_down_falls_back_to_odsay_without_failing():
+    fake = FakeOdsay()
+    result = routes(redis_service(fake, FakeRedis(broken=True)), limit=1)
+    assert [r.total_minutes for r in result.routes] == [38] and result.unavailable_reason is None
+
+
+def test_unreadable_old_cache_entry_is_ignored():
+    redis, fake = FakeRedis(), FakeOdsay()
+    routes(redis_service(fake, redis))
+    (name,) = redis.data
+    redis.data[name] = "{not json"
+    routes(redis_service(fake, redis))
+    assert fake.searches == 2

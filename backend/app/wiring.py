@@ -69,7 +69,7 @@ from app.services.search_service import SearchService
 from app.services.station_service import BusStopSource, StationService, SubwaySource
 from app.services.stats_service import StatsService
 from app.services.transaction_service import TransactionService
-from app.services.transit_service import TransitService, TransitSource
+from app.services.transit_service import RedisTransitCache, TransitService, TransitSource
 
 # uvicorn이 기본으로 출력하는 로거에 남겨야 서버 로그에서 보인다
 logger = logging.getLogger("uvicorn.error")
@@ -300,7 +300,9 @@ def build_container(
     else:
         agent_store, agent_quota = MemoryConversationStore(), MemoryChatQuota(limits, clock)
     # 대중교통 길찾기는 ODsay 키가 있을 때만 부른다(없으면 source_unavailable). AI 도우미도 같은 캐시를 쓴다
-    transit_service = TransitService(transit_source, clock)
+    transit_service = TransitService(
+        transit_source, clock, cache=RedisTransitCache(redis, clock) if redis is not None else None
+    )
     agent_service = AgentService(
         chat_model,
         agent_store,

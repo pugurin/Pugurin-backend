@@ -1,20 +1,25 @@
 """대중교통 길찾기(집→직장). ODsay 결과를 같은 출발·도착(소수 5자리)마다 24시간 캐시한다.
+Redis가 있으면 Redis에 둬서 서버를 다시 띄워도 캐시가 남고(ODsay 하루 한도를 아낀다), 없으면(로컬·테스트) 메모리에 둔다.
 
 경로를 줄 수 없으면 예외 대신 `unavailable_reason`으로 알린다(200 + 빈 목록). ODsay 장애·한도·키 오류는 로그만 남긴다.
 """
 
 import asyncio
+import json
 import logging
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
+
 from app.adapters.molit.types import QuotaExceeded, SourceAuthError
-from app.adapters.odsay import OdsayError, Route, attach_paths
+from app.adapters.odsay import Leg, Line, OdsayError, Route, attach_paths
 from app.core.dates import Clock
 from app.repositories.ports import SourceUnavailable
 
@@ -68,12 +73,111 @@ def in_korea(lat: float, lng: float) -> bool:
     return KOREA_LAT[0] <= lat <= KOREA_LAT[1] and KOREA_LNG[0] <= lng <= KOREA_LNG[1]
 
 
+def _route_from_dict(d: dict) -> Route:
+    legs = [Leg(**{**leg, "line": Line(**leg["line"]) if leg.get("line") else None}) for leg in d["legs"]]
+    return Route(**{**d, "legs": legs})
+
+
+def _entry_dumps(entry: "_Entry") -> str:
+    return json.dumps(
+        {
+            "fetched_at": entry.fetched_at.isoformat(),
+            "routes": [asdict(r) for r in entry.routes],
+            "reason": entry.reason.value if entry.reason else None,
+            "with_path": {str(i): asdict(r) for i, r in entry.with_path.items()},
+        },
+        ensure_ascii=False,
+    )
+
+
+def _entry_loads(raw: str | bytes) -> "_Entry":
+    d = json.loads(raw)
+    return _Entry(
+        0.0,
+        datetime.fromisoformat(d["fetched_at"]),
+        [_route_from_dict(r) for r in d["routes"]],
+        UnavailableReason(d["reason"]) if d["reason"] else None,
+        {int(i): _route_from_dict(r) for i, r in d["with_path"].items()},
+    )
+
+
+class TransitCache(Protocol):
+    async def get(self, key: tuple[float, ...]) -> _Entry | None: ...
+
+    async def put(self, key: tuple[float, ...], entry: _Entry) -> None: ...
+
+
+class MemoryTransitCache:
+    """프로세스 하나에서만 맞고 재시작하면 사라진다(로컬·테스트용)."""
+
+    def __init__(self, monotonic: Callable[[], float] = time.monotonic):
+        self._monotonic = monotonic
+        self._items: OrderedDict[tuple[float, ...], _Entry] = OrderedDict()
+
+    async def get(self, key: tuple[float, ...]) -> _Entry | None:
+        entry = self._items.get(key)
+        if entry is None:
+            return None
+        if entry.expires <= self._monotonic():
+            del self._items[key]
+            return None
+        self._items.move_to_end(key)
+        return entry
+
+    async def put(self, key: tuple[float, ...], entry: _Entry) -> None:
+        self._items[key] = entry
+        self._items.move_to_end(key)
+        while len(self._items) > CACHE_MAX_ENTRIES:
+            self._items.popitem(last=False)
+
+
+class RedisTransitCache:
+    """Redis에 24시간 둔다. Redis가 안 되면 캐시 없이 ODsay를 부른다(길찾기를 막지 않는다)."""
+
+    def __init__(self, redis: Redis, clock: Clock):
+        self._redis = redis
+        self._clock = clock
+
+    @staticmethod
+    def _name(key: tuple[float, ...]) -> str:
+        return "transit:route:" + ",".join(f"{c:.5f}" for c in key)
+
+    async def get(self, key: tuple[float, ...]) -> _Entry | None:
+        try:
+            raw = await self._redis.get(self._name(key))
+        except RedisError as e:
+            logger.warning("길찾기 캐시를 읽지 못했습니다: %s", type(e).__name__)
+            return None
+        if not raw:
+            return None
+        try:
+            return _entry_loads(raw)
+        except (KeyError, TypeError, ValueError):
+            return None  # 형식이 바뀐 옛 캐시는 없는 것으로 본다
+
+    async def put(self, key: tuple[float, ...], entry: _Entry) -> None:
+        # 노선 그래픽을 붙이느라 다시 저장해도 처음 받은 시각 기준 24시간을 넘기지 않는다
+        remaining = CACHE_SECONDS - int((self._clock() - entry.fetched_at).total_seconds())
+        if remaining <= 0:
+            return
+        try:
+            await self._redis.set(self._name(key), _entry_dumps(entry), ex=remaining)
+        except RedisError as e:
+            logger.warning("길찾기 캐시를 저장하지 못했습니다: %s", type(e).__name__)
+
+
 class TransitService:
-    def __init__(self, source: TransitSource | None, clock: Clock, monotonic: Callable[[], float] = time.monotonic):
+    def __init__(
+        self,
+        source: TransitSource | None,
+        clock: Clock,
+        monotonic: Callable[[], float] = time.monotonic,
+        cache: TransitCache | None = None,
+    ):
         self._source = source
         self._clock = clock
         self._monotonic = monotonic
-        self._cache: OrderedDict[tuple[float, ...], _Entry] = OrderedDict()
+        self._cache: TransitCache = cache or MemoryTransitCache(monotonic)
         # 같은 출발·도착을 동시에 물으면 ODsay는 한 번만 부르고 결과를 나눠 쓴다
         self._inflight: dict[tuple[float, ...], asyncio.Task[_Entry | None]] = {}
 
@@ -85,7 +189,7 @@ class TransitService:
         key = _key(from_lat, from_lng, to_lat, to_lng)
         if not (in_korea(from_lat, from_lng) and in_korea(to_lat, to_lng)):
             return TransitResult([], UnavailableReason.no_route, self._clock())
-        entry = self._cached(key)
+        entry = await self._cache.get(key)
         if entry is None:
             entry = await self._fetch_once(key)
             if entry is None:
@@ -95,7 +199,7 @@ class TransitService:
         count = min(limit, len(entry.routes))
         if not include_path:
             return TransitResult(entry.routes[:count], None, entry.fetched_at)
-        return TransitResult([await self._with_path(entry, i) for i in range(count)], None, entry.fetched_at)
+        return TransitResult([await self._with_path(key, entry, i) for i in range(count)], None, entry.fetched_at)
 
     async def _fetch_once(self, key) -> _Entry | None:
         task = self._inflight.get(key)
@@ -104,16 +208,6 @@ class TransitService:
             self._inflight[key] = task
             task.add_done_callback(lambda _: self._inflight.pop(key, None))
         return await asyncio.shield(task)
-
-    def _cached(self, key) -> _Entry | None:
-        entry = self._cache.get(key)
-        if entry is None:
-            return None
-        if entry.expires <= self._monotonic():
-            del self._cache[key]
-            return None
-        self._cache.move_to_end(key)
-        return entry
 
     async def _fetch(self, key) -> _Entry | None:
         """ODsay를 부른다. 장애·한도·키 오류면 None(캐시하지 않아 다음 요청에서 다시 시도)."""
@@ -142,18 +236,17 @@ class TransitService:
             logger.warning("ODsay 길찾기 응답을 읽지 못했습니다: %s", type(e).__name__)
             return None
         entry = _Entry(self._monotonic() + CACHE_SECONDS, self._clock(), routes, reason)
-        self._cache[key] = entry
-        while len(self._cache) > CACHE_MAX_ENTRIES:
-            self._cache.popitem(last=False)
+        await self._cache.put(key, entry)
         return entry
 
-    async def _with_path(self, entry: _Entry, i: int) -> Route:
+    async def _with_path(self, key: tuple[float, ...], entry: _Entry, i: int) -> Route:
         """i번째 경로에 구간 좌표를 붙인다. 실패하면 path=null로 두고 다음 요청에서 다시 시도한다."""
         if i in entry.with_path:
             return entry.with_path[i]
         route = entry.routes[i]
         if not route.map_obj or self._source is None:
             entry.with_path[i] = route
+            await self._cache.put(key, entry)
             return route
         try:
             done = attach_paths(route, await self._source.lanes(route.map_obj))
@@ -164,4 +257,5 @@ class TransitService:
             logger.warning("ODsay 노선 그래픽 응답을 읽지 못했습니다: %s", type(e).__name__)
             return route
         entry.with_path[i] = done
+        await self._cache.put(key, entry)
         return done

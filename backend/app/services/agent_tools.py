@@ -11,6 +11,7 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
+from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import Any, Protocol
 from uuid import UUID
@@ -22,6 +23,7 @@ from app.adapters.kakao import Place
 from app.adapters.molit.types import QuotaExceeded, SourceAuthError
 from app.core.errors import AppError
 from app.core.geo import BBox, distance_m, m2_to_pyeong
+from app.core.text import normalize
 from app.repositories.ports import MarketRepository, SourceUnavailable
 from app.repositories.types import (
     AuctionFilter,
@@ -142,6 +144,43 @@ SCHOOL_SUFFIXES = (
     ("중", "중학교"),
     ("고", "고등학교"),
 )
+
+
+FUZZY_CUTOFF = 0.6  # 오타로 보고 같은 이름이라 치는 최소 비슷함(0~1)
+FUZZY_PROBES = 10  # 오타 보정에서 후보를 모으려고 던지는 조각 검색 수
+FUZZY_POOL = 100  # 조각 하나로 가져오는 후보 수
+_SCHOOL_TAIL = re.compile(r"(초등학교|중학교|고등학교|초|중|고)$")
+
+
+def _probes(name: str, *, school: bool = False) -> list[str]:
+    """이름을 낱말(공백 기준)마다 두 글자씩 자른 조각들. 오타가 한 글자여도 다른 조각은 맞는다.
+
+    세 글자 이하 낱말('부젼동')은 조각이 모두 오타를 끼므로 한 글자씩도 쓴다. 학교는 '초·중·고'를 뺀 이름만 쓴다.
+    """
+    probes: list[str] = []
+    for word in name.split() or [name]:
+        text = normalize(word)
+        if school:
+            text = _SCHOOL_TAIL.sub("", text) or text
+        if len(text) <= 3:
+            probes += list(text)
+        probes += [text] if len(text) <= 2 else [text[i : i + 2] for i in range(len(text) - 1)]
+    return [p for p in dict.fromkeys(probes) if p][:FUZZY_PROBES]
+
+
+def _similar(query: str, name: str) -> float:
+    """오타를 봐줄 비슷함. 이름 전체와 마지막 낱말('해운대구 송정동'의 '송정동') 중 더 비슷한 쪽."""
+    q = normalize(query)
+    candidates = [normalize(name), normalize(name.split()[-1])] if name.split() else [normalize(name)]
+    return max(SequenceMatcher(None, q, c).ratio() for c in candidates)
+
+
+def best_matches(query: str, names: dict[str, str]) -> list[str]:
+    """{키: 이름} 중 오타 정도로 비슷한 것의 키. 가장 비슷한 것들(동점 포함)만, 없으면 빈 목록."""
+    scored = sorted(((_similar(query, n), k) for k, n in names.items()), reverse=True)
+    if not scored or scored[0][0] < FUZZY_CUTOFF:
+        return []
+    return [k for s, k in scored if s == scored[0][0]]
 
 
 def expand_place(name: str) -> str:
@@ -639,9 +678,12 @@ class AgentTools:
             raise ToolInputError("area에 지역 이름을 넣으세요(또는 find_area로 찾은 area_code)")
         query = await self._full_sigungu(AREA_ALIASES.get(name.replace(" ", ""), name))
         hits = await self._busan_hits(query, 10)
+        top = [h for h in hits if h.score == hits[0].score] if hits else []
         if not hits:
-            raise ToolInputError("부산 밖이거나 모르는 지역이라 데이터가 없어요")
-        top = [h for h in hits if h.score == hits[0].score]
+            top = await self._fuzzy_regions(query)  # '송졍동'처럼 글자가 하나 틀려도 비슷한 이름을 찾는다
+            if not top:
+                raise ToolInputError("부산 밖이거나 모르는 지역이라 데이터가 없어요")
+            hits = top
         found = await self._eup(top, query)
         if found is None:
             if len(top) > 1 and all(h.level == "dong" for h in top) and len({h.code[:5] for h in top}) > 1:
@@ -656,6 +698,18 @@ class AgentTools:
 
     async def _busan_hits(self, query: str, limit: int):
         return [h for h in await self._repo.search_regions(query, limit) if h.code.startswith(BUSAN_PREFIX)]
+
+    async def _fuzzy_regions(self, query: str) -> list:
+        """이름이 안 맞을 때 오타를 봐 준다: 조각으로 후보를 모아 가장 비슷한 부산 지역을 돌려준다."""
+        found: dict[str, Any] = {}
+        if normalize(query).endswith(("구", "군")):
+            return []  # 구·군 이름은 몇 개 안 돼서 오타로 보지 않는다('강남구'를 '강서구'로 잘못 알아듣지 않게)
+        for probe in _probes(query):
+            for h in await self._busan_hits(probe, FUZZY_POOL):
+                if h.level == "dong":
+                    found.setdefault(h.code, h)
+        keys = best_matches(query, {code: h.name for code, h in found.items()})
+        return [found[k] for k in keys]
 
     async def _full_sigungu(self, query: str) -> str:
         """'기장 서부리'·'해운대 송정동'처럼 구·군을 줄여 말했으면 '기장군 서부리'로 바꾼다."""
@@ -1016,12 +1070,23 @@ class AgentTools:
         schools = [
             s for s in await places.search_schools(name, 20, today=self._today) if s.level == SchoolLevel.elementary
         ]
+        if not schools:
+            schools = await self._fuzzy_elementary(places, name)  # '구프초'처럼 오타가 있어도 비슷한 학교를 찾는다
         zone = await places.school_zone(schools[0].id) if schools else None
         if zone is None:
             extra.not_applied.append(f"'{name}' 초등학교의 통학구역을 찾지 못해 배정 조건은 빼고 찾았어요")
             return rows
         extra.applied["assigned_elementary"] = schools[0].name
         return [r for r in rows if _in_geometry(zone.geometry, r.complex.lat, r.complex.lng)]
+
+    async def _fuzzy_elementary(self, places, name: str) -> list:
+        found: dict[str, Any] = {}
+        for probe in _probes(name, school=True):
+            for s in await places.search_schools(probe, FUZZY_POOL, today=self._today):
+                if s.level == SchoolLevel.elementary:
+                    found.setdefault(s.id, s)
+        keys = best_matches(expand_place(name), {i: s.name for i, s in found.items()})
+        return [found[k] for k in keys]
 
     def _picked(self, pick: Any) -> str:
         """지난 답의 순번(1부터) → found 키."""

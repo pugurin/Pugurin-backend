@@ -448,3 +448,17 @@ def test_kakao_station_failure_is_cached_briefly_and_concurrent_calls_share_one_
     assert all(isinstance(r, Exception) for r in [*results, *again])
     assert first_calls == 2  # 동시 요청 둘이 받기 한 번(첫 칸 + 재시도 1회)을 같이 기다렸다
     assert calls == first_calls  # 실패는 잠깐 기억해 바로 다시 묻지 않는다
+
+
+def test_assigned_elementary_with_a_typo_still_finds_the_school():
+    probe = tools()
+    first = run(probe)["complexes"][0]
+    c = card(probe, first["complex_id"])
+    places = FakePlaces(
+        schools=[school("e1", "가짜초등학교", c["lat"], c["lng"])],
+        zones={"e1": square(c["lat"], c["lng"])},
+    )
+    t = tools(places=places)
+    found = run(t, assigned_elementary="가자초")["complexes"]  # 한 글자 오타
+    assert first["complex_id"] in [x["complex_id"] for x in found]
+    assert t.conditions.assigned_elementary == "가짜초등학교"

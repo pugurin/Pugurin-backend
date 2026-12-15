@@ -406,3 +406,32 @@ def test_eup_area_box_covers_all_its_ri():
     boxes = [t._repo.boxes[c] for c in ("2671025621", "2671025625")]
     min_lng, min_lat, max_lng, max_lat = area["bbox"]
     assert all(min_lng <= b[0] and min_lat <= b[1] and b[2] <= max_lng and b[3] <= max_lat for b in boxes)
+
+
+@pytest.mark.parametrize(
+    ("typo", "code"),
+    [
+        ("해운대구 송졍동", "2635010800"),
+        ("부젼동", "2623010200"),
+        ("강서구", "26440"),  # 오타가 아니면 그대로
+    ],
+)
+def test_area_typos_are_forgiven(typo, code):
+    got_code, _ = area_of(typo)
+    assert got_code == code
+
+
+@pytest.mark.parametrize("name", ["서울", "강남구", "아무데나", "뉴욕"])
+def test_unrelated_names_are_not_guessed(name):
+    from app.services.agent_tools import ToolInputError
+
+    with pytest.raises(ToolInputError):
+        area_of(name)
+
+
+def test_typo_in_a_name_shared_by_two_districts_still_asks_which():
+    from app.services.agent_tools import ToolInputError
+
+    with pytest.raises(ToolInputError) as e:
+        area_of("송졍동")
+    assert "강서구 송정동" in str(e.value) and "해운대구 송정동" in str(e.value)
